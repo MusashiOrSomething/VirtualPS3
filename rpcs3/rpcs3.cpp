@@ -1381,6 +1381,13 @@ int run_rpcs3(int argc, char** argv)
 			Emu.BootBigPictureMode();
 		});
 	}
+	else if (g_cfg.misc.start_xmb_on_boot && !is_updating && !parser.isSet(arg_installfw) && !parser.isSet(arg_installpkg))
+	{
+		if (auto* gui_app = qobject_cast<gui_application*>(app.data()); gui_app && gui_app->m_main_window)
+		{
+			QTimer::singleShot(0, gui_app->m_main_window, &main_window::BootStartupXmb);
+		}
+	}
 
 	// run event loop (maybe only needed for the gui application)
 	if (gui_application* gui_app = qobject_cast<gui_application*>(app.data()))

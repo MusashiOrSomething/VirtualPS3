@@ -381,6 +381,7 @@ struct cfg_root : cfg::node
 		cfg::_bool autopause{ this, "Pause emulation on RPCS3 focus loss", false, true };
 		cfg::_bool start_fullscreen{ this, "Start games in fullscreen mode", true, true };
 		cfg::_bool start_big_picture_mode{ this, "Start Big Picture Mode on boot", false, true };
+		cfg::_bool start_xmb_on_boot{ this, "Start XMB on boot", false, true };
 		cfg::_bool prevent_display_sleep{ this, "Prevent display sleep while running games", true, true };
 		cfg::_bool show_trophy_popups{ this, "Show trophy popups", true, true };
 		cfg::_bool show_rpcn_popups{ this, "Show RPCN popups", true, true };

@@ -72,6 +72,7 @@ public:
 	void show();
 	void Init();
 	void OnMissingFw();
+	void BootStartupXmb();
 	static bool InstallPackages(main_window* mw, QStringList file_paths = {}, bool from_boot = false, bool from_optical_drive = false);
 	static void InstallPup(main_window* mw, QString file_path = "");
 

@@ -199,6 +199,7 @@ enum class emu_settings_type
 	PauseOnFocusLoss,
 	StartGameFullscreen,
 	StartBigPictureModeOnBoot,
+	StartXmbOnBoot,
 	PreventDisplaySleep,
 	ShowTrophyPopups,
 	ShowRpcnPopups,

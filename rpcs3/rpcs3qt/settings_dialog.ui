@@ -3281,6 +3281,13 @@
                    </widget>
                   </item>
                   <item>
+                   <widget class="QCheckBox" name="startXmbOnBoot">
+                    <property name="text">
+                     <string>Boot PS3 XMB on startup (experimental)</string>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
                    <widget class="QCheckBox" name="useRecursiveScan">
                     <property name="text">
                      <string>Use recursive scan</string>

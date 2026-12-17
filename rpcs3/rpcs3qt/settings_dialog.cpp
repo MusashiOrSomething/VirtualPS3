@@ -1855,6 +1855,7 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 		SubscribeTooltip(ui->gs_hideMouseOnIdle_widget, tooltips.settings.hide_mouse_on_idle);
 		
 		EnhanceCheckBox(emu_settings_type::StartBigPictureModeOnBoot, ui->startBigPictureModeOnBoot, tooltips.settings.start_big_picture_mode_on_boot);
+		EnhanceCheckBox(emu_settings_type::StartXmbOnBoot, ui->startXmbOnBoot, tooltips.settings.start_xmb_on_boot);
 
 		ui->gs_disableMouse->setChecked(m_gui_settings->GetValue(gui::gs_disableMouse).toBool());
 		connect(ui->gs_disableMouse, &QCheckBox::toggled, [this](bool checked)
@@ -1938,6 +1939,7 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 		ui->gb_viewport->setEnabled(false);
 		ui->gb_viewport->setVisible(false);
 		ui->startBigPictureModeOnBoot->setDisabled(true);
+		ui->startXmbOnBoot->setDisabled(true);
 	}
 
 	// Game window title builder

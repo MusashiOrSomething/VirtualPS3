@@ -719,6 +719,25 @@ void main_window::BootISO()
 	Boot(path.toStdString(), "", true, true);
 }
 
+void main_window::BootStartupXmb()
+{
+	// Another request may have started emulation while this call was queued.
+	if (!Emu.IsStopped() || Emu.IsBootingRestricted())
+	{
+		gui_log.notice("Skipping XMB startup because the emulator is busy.");
+		return;
+	}
+
+	if (!fs::is_file(g_cfg_vfs.get_dev_flash() + "/vsh/module/vsh.self"))
+	{
+		gui_log.warning("Skipping XMB startup because vsh.self is missing. Install PS3 firmware first.");
+		return;
+	}
+
+	gui_log.notice("Starting PS3 XMB from the experimental startup setting.");
+	BootVSH();
+}
+
 void main_window::BootVSH()
 {
 	gui_log.notice("Booting from BootVSH...");
