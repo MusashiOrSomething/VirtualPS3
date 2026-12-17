@@ -1,0 +1,93 @@
+name: VirtualPS3 Windows
+on:
+  push:
+    branches: [experimental/xmb]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: virtualps3-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    if: github.repository == 'MusashiOrSomething/VirtualPS3'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    env:
+      LLVM_VER: '23.1.6'
+      QT_VER_MAIN: '6'
+      QT_VER: '6.12.1'
+      QT_VER_MSVC: msvc2022
+      QT_DATE: '202611180427'
+      QTDIR: 'C:\Qt\6.12.1\msvc2022_64'
+      VULKAN_VER: '1.4.341.1'
+      VULKAN_SDK: 'C:\VulkanSDK\1.4.341.1'
+      VULKAN_SDK_SHA: bcf2d75aa9556889ab974858666e20b3655b6055a0db704ccb47279ff33b5bfe
+      CCACHE_SHA: 859141059ac950e1e8cd042c66f842f26b9e3a62a1669a69fe6ba180cb58bbdf
+      CCACHE_BIN_DIR: 'C:\ccache_bin'
+      CCACHE_DIR: 'C:\ccache'
+      DEPS_CACHE_DIR: ./dependency_cache
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare Windows dependencies using the RPCS3 setup script
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use HTTPS and the official SDK endpoint. Keep upstream checksum checks.
+          sed -e 's|^QT_HOST=.*|QT_HOST="https://download.qt.io/"|' \
+              -e 's|^VULKAN_SDK_URL=.*|VULKAN_SDK_URL="https://sdk.lunarg.com/sdk/download/$VULKAN_VER/windows/vulkan_sdk.exe"|' \
+              -e 's/\*vulkansdk\*)/*vulkansdk*|*vulkan_sdk.exe)/' \
+              .ci/setup-windows.sh > "$RUNNER_TEMP/virtualps3-setup.sh"
+          bash -e "$RUNNER_TEMP/virtualps3-setup.sh"
+
+      - name: Restore packages and compile Release x64
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $msbuild = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\amd64\MSBuild.exe' | Select-Object -First 1
+          if (!$msbuild) { throw 'MSBuild x64 missing' }
+          foreach ($file in @("$env:QTDIR\bin\Qt6Core.dll", "$env:VULKAN_SDK\Include\vulkan\vulkan.h", 'build\lib_ext\Release-x64\llvm_build\lib\LLVMCore.lib')) {
+            if (!(Test-Path -LiteralPath $file)) { throw "Missing dependency $file" }
+          }
+          & $msbuild rpcs3.sln -restore -p:RestorePackagesConfig=true -p:Configuration=Release -p:Platform=x64 -p:PreferredToolArchitecture=x64 -m:2 -v:minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Run RPCS3 unit tests
+        shell: pwsh
+        run: .\build\lib\Release-x64\rpcs3_test.exe
+
+      - name: Stage a fresh portable build and source information
+        shell: pwsh
+        run: |
+          foreach ($file in 'bin\rpcs3.exe','bin\Qt6Core.dll','bin\qt6\plugins\platforms\qwindows.dll') {
+            if (!(Test-Path -LiteralPath $file)) { throw "Missing runtime file $file" }
+          }
+          $dest = New-Item -ItemType Directory -Path 'artifact\VirtualPS3' -Force
+          Get-ChildItem bin | Where-Object {
+            $_.Name -notmatch '^(portable|dev_.*|games|config|cache|log|savestates|captures|vc_redist.x64.exe)$'
+          } | Copy-Item -Destination $dest.FullName -Recurse
+          Get-ChildItem $dest.FullName -Recurse -Force | Where-Object {
+            $_.Name -match '^(dev_.*|games\.yml|config\.yml)$|\.(pup|pkg|rap|rif|iso|bin\.edat|log|sfo)$|^EBOOT\.BIN$'
+          } | ForEach-Object { throw "Unexpected runtime data: $($_.Name)" }
+          Get-ChildItem $dest.FullName -File -Include *.pdb,*.lib,*.exp -Recurse | Remove-Item
+          New-Item -ItemType Directory "$dest\portable" | Out-Null
+          'Keep this directory beside rpcs3.exe for isolated settings and storage.' | Set-Content "$dest\portable\README.txt"
+          Copy-Item LICENSE,BUILDING.md -Destination $dest.FullName
+          "Experimental RPCS3 fork, Release x64. Source https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA" | Set-Content "$dest\SOURCE.txt"
+          git submodule status | Add-Content "$dest\SOURCE.txt"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (Get-FileHash "$dest\rpcs3.exe" -Algorithm SHA256).Hash | Set-Content "$dest\rpcs3.exe.sha256"
+
+      - name: Upload portable Windows build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: VirtualPS3-Windows-x64-${{ github.sha }}
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 7
