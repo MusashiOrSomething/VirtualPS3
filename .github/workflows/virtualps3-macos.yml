@@ -19,7 +19,7 @@ jobs:
       matrix:
         include:
           - label: Apple Silicon
-            runner: macos-26
+            runner: macos-15
             arch: arm64
           - label: Intel
             runner: macos-15-intel
