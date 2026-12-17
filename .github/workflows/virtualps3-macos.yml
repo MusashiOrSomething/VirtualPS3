@@ -1,0 +1,105 @@
+name: VirtualPS3 macOS
+on:
+  push:
+    branches: [experimental/xmb]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: virtualps3-mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    if: github.repository == 'MusashiOrSomething/VirtualPS3'
+    name: macOS • ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Apple Silicon
+            runner: macos-26
+            arch: arm64
+          - label: Intel
+            runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      QT_VER: '6.12.1'
+      QT_VER_MAIN: '6'
+      LLVM_COMPILER_VER: '23'
+      CCACHE_DIR: /tmp/ccache_dir
+      RUN_UNIT_TESTS: 'ON'
+      RELEASE_MESSAGE: ../GitHubReleaseMessage.txt
+      BUILD_ARTIFACTSTAGINGDIRECTORY: ${{ github.workspace }}/artifacts
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up RPCS3 dependencies
+        uses: melusina-org/setup-macports@66fd4bdb47d9eb8033b1f2634479d1cc8c556b7f # v1
+        with:
+          parameters: .github/parameters/setup-macports.yaml
+
+      - name: Build, test and bundle with the upstream Mac scripts
+        run: |
+          set -eo pipefail
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          mkdir -p "$BUILD_ARTIFACTSTAGINGDIRECTORY"
+          .ci/build-mac.sh
+
+      - name: Verify the app and package with Finder-compatible permissions
+        run: |
+          set -euo pipefail
+          app=build/bin/RPCS3.app
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          test -x "$app/Contents/MacOS/$exe"
+          lipo "$app/Contents/MacOS/$exe" -verify_arch "$EXPECTED_ARCH"
+          test -f "$app/Contents/Frameworks/libMoltenVK.dylib"
+          codesign --verify --deep "$app"
+          if find "$app" \( -iname '*.pup' -o -iname '*.rap' -o -iname 'dev_hdd0' -o -iname 'dev_flash' -o -iname 'EBOOT.BIN' \) -print | grep .; then
+            exit 1
+          fi
+          folder="VirtualPS3-$EXPECTED_ARCH"
+          mkdir "$folder"
+          ditto "$app" "$folder/RPCS3.app"
+          cp LICENSE BUILDING.md "$folder/"
+          cat > "$folder/Start VirtualPS3.command" <<'LAUNCH'
+          #!/bin/bash
+          set -eu
+          cd "$(dirname "$0")"
+          export HOME="$PWD/TestProfile"
+          mkdir -p "$HOME/Library/Application Support" "$HOME/Library/Caches"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' RPCS3.app/Contents/Info.plist)
+          exec "$PWD/RPCS3.app/Contents/MacOS/$executable" "$@"
+          LAUNCH
+          chmod 755 "$folder/Start VirtualPS3.command"
+          bash -n "$folder/Start VirtualPS3.command"
+          cat > "$folder/README.txt" <<EOF
+          Experimental RPCS3 build for macOS $EXPECTED_ARCH
+          Source https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA
+          Extract into a new writable folder. Use Start VirtualPS3.command for a separate TestProfile.
+          Opening RPCS3.app directly can use normal RPCS3 data. Check virtual paths before installing firmware.
+          No games or firmware included. The app is ad hoc signed and has no Apple notarization.
+          Verify File > Boot VSH/XMB manually before enabling the experimental startup option under Emulator.
+          EOF
+          ditto -c -k --sequesterRsrc --keepParent "$folder" "$folder.zip"
+          unzip -tq "$folder.zip"
+          shasum -a 256 "$folder.zip" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Mac ZIP for seven days
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: VirtualPS3-macOS-${{ matrix.arch }}-${{ github.sha }}
+          path: VirtualPS3-${{ matrix.arch }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
