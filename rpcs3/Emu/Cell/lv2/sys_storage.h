@@ -32,6 +32,7 @@ struct lv2_storage
 	const fs::file file;
 	const u64 mode;
 	const u64 flags;
+	atomic_t<u32> xmb_queue_id = 0;
 
 	lv2_storage(u64 device_id, fs::file&& file, u64 mode, u64 flags)
 		: device_id(device_id)

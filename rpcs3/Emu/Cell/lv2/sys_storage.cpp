@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "Emu/IdManager.h"
+#include "Emu/System.h"
+#include "Emu/system_config.h"
+#include "Emu/VFS.h"
 
 #include "Emu/Cell/ErrorCodes.h"
 #include "sys_event.h"
@@ -7,6 +10,9 @@
 #include "util/shared_ptr.hpp"
 
 #include "sys_storage.h"
+#include "xmb_bdvd.h"
+
+#include <optional>
 
 LOG_CHANNEL(sys_storage);
 
@@ -16,7 +22,62 @@ namespace
 	{
 		// This is probably wrong and should be assigned per fd or something
 		atomic_ptr<lv2_event_queue> asyncequeue;
+		atomic_t<bool> xmb_disc_announced = false;
 	};
+
+	bool has_xmb_disc()
+	{
+		return g_cfg.misc.start_xmb_on_boot && Emu.IsVsh() && !vfs::get("/dev_bdvd").empty();
+	}
+
+	shared_ptr<lv2_storage> get_xmb_drive(u32 fd)
+	{
+		if (has_xmb_disc())
+		{
+			if (auto handle = idm::get_unlocked<lv2_storage>(fd); handle && handle->device_id == BDVD_DRIVE)
+			{
+				return handle;
+			}
+		}
+
+		return {};
+	}
+
+	// An empty result leaves unknown commands to the upstream stub.
+	std::optional<error_code> xmb_identify_disc(u64 cmd, vm::ptr<void> in, u64 inlen, vm::ptr<void> out, u64 outlen)
+	{
+		std::array<u8, 10> cdb{};
+		if (cmd == xmb_bdvd::atapi)
+		{
+			if (inlen < cdb.size())
+			{
+				return CELL_EINVAL;
+			}
+			if (!in || !vm::try_access(in.addr(), cdb.data(), sizeof(cdb), false))
+			{
+				return CELL_EFAULT;
+			}
+		}
+
+		auto reply = xmb_bdvd::identify(cmd, cdb);
+		if (!reply.size)
+		{
+			sys_storage.notice("XMB: unhandled BD command 0x%llx (opcode=0x%x, outlen=0x%llx)", cmd, cdb[0], outlen);
+			return std::nullopt;
+		}
+
+		if (outlen < reply.size)
+		{
+			return CELL_EINVAL;
+		}
+		if (!out || !vm::try_access(out.addr(), reply.bytes.data(), reply.size, true))
+		{
+			return CELL_EFAULT;
+		}
+
+		sys_storage.notice("XMB: PS3 BD profile 0x%x (command=0x%llx, opcode=0x%x, bytes=%u)", xmb_bdvd::ps3_bd, cmd, cdb[0], reply.size);
+		return CELL_OK;
+	}
 }
 
 error_code sys_storage_open(u64 device, u64 mode, vm::ptr<u32> fd, u64 flags)
@@ -107,6 +168,14 @@ error_code sys_storage_write(u32 fd, u32 mode, u32 start_sector, u32 num_sectors
 
 error_code sys_storage_send_device_command(u32 dev_handle, u64 cmd, vm::ptr<void> in, u64 inlen, vm::ptr<void> out, u64 outlen)
 {
+	if (get_xmb_drive(dev_handle))
+	{
+		if (const auto result = xmb_identify_disc(cmd, in, inlen, out, outlen))
+		{
+			return *result;
+		}
+	}
+
 	sys_storage.todo("sys_storage_send_device_command(dev_handle=0x%x, cmd=0x%llx, in=*0x%x, inlen=0x%x, out=*0x%x, outlen=0x%x)", dev_handle, cmd, in, inlen, out, outlen);
 
 	return CELL_OK;
@@ -120,6 +189,17 @@ error_code sys_storage_async_configure(u32 fd, u32 io_buf, u32 equeue_id, u32 un
 
 	if (auto queue = idm::get_unlocked<lv2_obj, lv2_event_queue>(equeue_id))
 	{
+		if (auto drive = get_xmb_drive(fd))
+		{
+			if (queue->type != SYS_PPU_QUEUE)
+			{
+				return CELL_EINVAL;
+			}
+
+			drive->xmb_queue_id = equeue_id;
+			return CELL_OK;
+		}
+
 		manager.asyncequeue.store(queue);
 	}
 	else
@@ -132,6 +212,29 @@ error_code sys_storage_async_configure(u32 fd, u32 io_buf, u32 equeue_id, u32 un
 
 error_code sys_storage_async_send_device_command(u32 dev_handle, u64 cmd, vm::ptr<void> in, u64 inlen, vm::ptr<void> out, u64 outlen, u64 unk)
 {
+	if (auto drive = get_xmb_drive(dev_handle))
+	{
+		const auto q = idm::get_unlocked<lv2_obj, lv2_event_queue>(drive->xmb_queue_id.load());
+		if (!q || q->type != SYS_PPU_QUEUE)
+		{
+			return CELL_ESRCH;
+		}
+
+		const auto status = xmb_identify_disc(cmd, in, inlen, out, outlen);
+		if (status && *status)
+		{
+			return *status;
+		}
+
+		// The caller's tag belongs in data1. A successful command has zero
+		// status. Keep the old stub completion for unimplemented commands.
+		if (const auto result = q->send(0, unk, status ? 0 : unk, status ? 0 : unk))
+		{
+			return result;
+		}
+		return CELL_OK;
+	}
+
 	sys_storage.todo("sys_storage_async_send_device_command(dev_handle=0x%x, cmd=0x%llx, in=*0x%x, inlen=0x%x, out=*0x%x, outlen=0x%x, unk=0x%x)", dev_handle, cmd, in, inlen, out, outlen, unk);
 
 	auto& manager = g_fxo->get<storage_manager>();
@@ -391,6 +494,35 @@ error_code sys_storage_report_devices(u32 storages, u32 start, u32 devices, vm::
 
 error_code sys_storage_configure_medium_event(u32 fd, u32 equeue_id, u32 c)
 {
+	// VSH subscribes to all media (fd=0) before opening the BD device.
+	// Announce the cold-boot disc once per emulation session, never per poll.
+	if (fd == 0 && equeue_id && has_xmb_disc())
+	{
+		const auto q = idm::get_unlocked<lv2_obj, lv2_event_queue>(equeue_id);
+		if (!q || q->type != SYS_PPU_QUEUE || q->size < 2)
+		{
+			return CELL_EINVAL;
+		}
+
+		auto& announced = g_fxo->get<storage_manager>().xmb_disc_announced;
+		if (!announced.exchange(true))
+		{
+			constexpr u64 mounting = 7;
+			constexpr u64 inserted = 3;
+			constexpr u64 profile = u64{xmb_bdvd::ps3_bd} << 32;
+			if (q->send(0, mounting, 0, BDVD_DRIVE) || q->send(0, inserted, profile, BDVD_DRIVE))
+			{
+				announced = false;
+				sys_storage.warning("XMB: failed to queue BD insertion (queue=0x%x)", equeue_id);
+			}
+			else
+			{
+				sys_storage.notice("XMB: queued BD insertion (queue=0x%x)", equeue_id);
+			}
+		}
+		return CELL_OK;
+	}
+
 	sys_storage.todo("sys_storage_configure_medium_event(fd=0x%x, equeue_id=0x%x, c=0x%x)", fd, equeue_id, c);
 
 	return CELL_OK;

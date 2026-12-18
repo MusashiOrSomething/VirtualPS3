@@ -3859,7 +3859,21 @@ error_code sys_fs_mount(ppu_thread& ppu, vm::cptr<char> dev_name, vm::cptr<char>
 	if (mp == &g_mp_sys_no_device)
 		return {CELL_ENXIO, device_name};
 
-	if (g_fxo->get<lv2_fs_mount_info_map>().is_device_mounted(device_name) || !lock.try_lock())
+	if (g_fxo->get<lv2_fs_mount_info_map>().is_device_mounted(device_name))
+	{
+		// Let VSH claim the exact read-only mount prepared at XMB boot.
+		if (mp == &g_mp_sys_dev_bdvd && device_name == mp->device && path_sv == mp->root &&
+			filesystem == mp->file_system && g_cfg.misc.start_xmb_on_boot && Emu.IsVsh() && lock.try_lock() &&
+			g_fxo->get<lv2_fs_mount_info_map>().lookup(path_sv) == mp && !vfs::get(path_sv).empty())
+		{
+			sys_fs.notice("XMB: reusing read-only /dev_bdvd mount");
+			return CELL_OK;
+		}
+
+		return {CELL_EBUSY, device_name};
+	}
+
+	if (!lock.try_lock())
 		return {CELL_EBUSY, device_name};
 
 	if (vfs_path.empty())

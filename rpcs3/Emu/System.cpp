@@ -2120,8 +2120,14 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			return error;
 		}
 
-		// Mount /dev_bdvd/ if necessary
-		if (bdvd_dir.empty() && disc.empty())
+		// An inserted disc is not the program being booted. Keep it out of title,
+		// package and argv resolution until the firmware executable is loaded.
+		std::string xmb_disc_dir;
+		if (g_cfg.misc.start_xmb_on_boot && from_dev_flash && m_path.ends_with("vsh.self"sv) && disc.empty())
+		{
+			xmb_disc_dir.swap(bdvd_dir);
+		}
+		else if (bdvd_dir.empty() && disc.empty())
 		{
 			std::string sfb_dir;
 			GetBdvdDir(bdvd_dir, sfb_dir, m_game_dir, elf_dir);
@@ -2732,6 +2738,24 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			if (!argv[0].starts_with("/dev_hdd0/game"sv) && m_cat == "HG"sv)
 			{
 				sys_log.error("Booting HG category outside of HDD0!");
+			}
+
+			// Mount only a complete PS3 game folder, before LV2 enumerates mounts.
+			// A missing or incomplete backup must not prevent VSH from starting.
+			if (!xmb_disc_dir.empty() && IsVsh())
+			{
+				const auto sfo = psf::load_object(xmb_disc_dir + "PS3_GAME/PARAM.SFO");
+				const auto id = psf::get_string(sfo, "TITLE_ID");
+				if (!id.empty() && psf::get_string(sfo, "CATEGORY") == "DG"sv &&
+					IsValidSfb(xmb_disc_dir + "PS3_DISC.SFB") && fs::is_file(xmb_disc_dir + "PS3_GAME/USRDIR/EBOOT.BIN") &&
+					vfs::mount("/dev_bdvd", xmb_disc_dir))
+				{
+					sys_log.notice("XMB: mounted PS3 disc '%s' at /dev_bdvd", id);
+				}
+				else
+				{
+					sys_log.warning("XMB: ignoring invalid or incomplete PS3 disc directory");
+				}
 			}
 
 			const auto _main = ensure(g_fxo->init<main_ppu_module<lv2_obj>>());
@@ -4889,7 +4913,7 @@ const std::string& Emulator::GetFakeCat() const
 
 const std::string Emulator::GetSfoDir(bool prefer_disc_sfo) const
 {
-	if (prefer_disc_sfo)
+	if (prefer_disc_sfo && !(g_cfg.misc.start_xmb_on_boot && IsVsh()))
 	{
 		const std::string sfo_dir = vfs::get("/dev_bdvd/PS3_GAME");
 
