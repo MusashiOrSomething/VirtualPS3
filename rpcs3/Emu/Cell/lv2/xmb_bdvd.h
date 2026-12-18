@@ -11,9 +11,36 @@ namespace xmb_bdvd
 	constexpr u64 get_profile = 0x11;
 	constexpr u64 atapi = 0x01;
 
+	// A cold-boot disc is announced once. A full queue can accept the
+	// mounting event but reject the insertion, so remember each separately.
+	struct insertion
+	{
+		bool ready = false;
+		bool mounting_sent = false;
+		bool inserted = false;
+
+		template <typename Send>
+		void notify(Send send)
+		{
+			if (!ready || inserted)
+			{
+				return;
+			}
+
+			if (!mounting_sent)
+			{
+				mounting_sent = send(7, 0);
+			}
+			if (mounting_sent)
+			{
+				inserted = send(3, u64{ps3_bd} << 32);
+			}
+		}
+	};
+
 	struct reply
 	{
-		alignas(8) std::array<u8, 8> bytes{};
+		alignas(8) std::array<u8, 34> bytes{};
 		u32 size = 0;
 	};
 
@@ -43,6 +70,14 @@ namespace xmb_bdvd
 			{
 				// Tray closed, media present. Polling is not a new insertion.
 				return {{0, 6, 4, 0x10, 0, 2, 0, 0}, size};
+			}
+			break;
+		case 0x51: // READ DISC INFORMATION, standard data only
+			if ((cdb[1] & 7) == 0)
+			{
+				// Finalized read-only disc with one session and one track.
+				// The two-byte length excludes itself, even on a short read.
+				return {{0, 32, 0x0e, 1, 1, 1, 1}, allocation < 34 ? allocation : 34};
 			}
 			break;
 		}

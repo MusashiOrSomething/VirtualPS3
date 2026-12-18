@@ -12,6 +12,7 @@
 #include "sys_storage.h"
 #include "xmb_bdvd.h"
 
+#include <mutex>
 #include <optional>
 
 LOG_CHANNEL(sys_storage);
@@ -22,7 +23,37 @@ namespace
 	{
 		// This is probably wrong and should be assigned per fd or something
 		atomic_ptr<lv2_event_queue> asyncequeue;
-		atomic_t<bool> xmb_disc_announced = false;
+
+		// VSH registers its listener and probes the drive on different threads.
+		std::mutex xmb_mutex;
+		shared_ptr<lv2_event_queue> xmb_media_queue;
+		shared_ptr<lv2_storage> xmb_profile_drive;
+		shared_ptr<lv2_event_queue> xmb_profile_queue;
+		xmb_bdvd::insertion xmb_disc;
+
+		// Called with xmb_mutex held. Never send media events to the
+		// asynchronous command queue in place of the media listener.
+		void notify_xmb_disc()
+		{
+			if (!xmb_media_queue || !xmb_disc.ready || xmb_disc.inserted)
+			{
+				return;
+			}
+
+			xmb_disc.notify([this](u64 event, u64 data)
+			{
+				return !xmb_media_queue->send(0, event, data, BDVD_DRIVE);
+			});
+
+			if (xmb_disc.inserted)
+			{
+				sys_storage.notice("XMB: queued BD insertion after drive probe (queue=0x%x)", xmb_media_queue->id);
+			}
+			else
+			{
+				sys_storage.warning("XMB: BD insertion pending (queue=0x%x, mounting_sent=%d)", xmb_media_queue->id, xmb_disc.mounting_sent);
+			}
+		}
 	};
 
 	bool has_xmb_disc()
@@ -196,7 +227,19 @@ error_code sys_storage_async_configure(u32 fd, u32 io_buf, u32 equeue_id, u32 un
 				return CELL_EINVAL;
 			}
 
+			std::lock_guard lock(manager.xmb_mutex);
 			drive->xmb_queue_id = equeue_id;
+
+			// VSH configures the drive again after consuming the GET PROFILE
+			// completion. Registration alone can precede even sys_storage_open.
+			if (manager.xmb_profile_drive.get() == drive.get() && manager.xmb_profile_queue.get() == queue.get())
+			{
+				manager.xmb_profile_drive.reset();
+				manager.xmb_profile_queue.reset();
+				manager.xmb_disc.ready = true;
+				sys_storage.notice("XMB: BD drive probe finished (fd=0x%x, queue=0x%x)", fd, equeue_id);
+			}
+			manager.notify_xmb_disc();
 			return CELL_OK;
 		}
 
@@ -214,6 +257,8 @@ error_code sys_storage_async_send_device_command(u32 dev_handle, u64 cmd, vm::pt
 {
 	if (auto drive = get_xmb_drive(dev_handle))
 	{
+		auto& manager = g_fxo->get<storage_manager>();
+		std::lock_guard lock(manager.xmb_mutex);
 		const auto q = idm::get_unlocked<lv2_obj, lv2_event_queue>(drive->xmb_queue_id.load());
 		if (!q || q->type != SYS_PPU_QUEUE)
 		{
@@ -231,6 +276,11 @@ error_code sys_storage_async_send_device_command(u32 dev_handle, u64 cmd, vm::pt
 		if (const auto result = q->send(0, unk, status ? 0 : unk, status ? 0 : unk))
 		{
 			return result;
+		}
+		if (status && cmd == xmb_bdvd::get_profile && !manager.xmb_disc.ready)
+		{
+			manager.xmb_profile_drive = drive;
+			manager.xmb_profile_queue = q;
 		}
 		return CELL_OK;
 	}
@@ -494,32 +544,28 @@ error_code sys_storage_report_devices(u32 storages, u32 start, u32 devices, vm::
 
 error_code sys_storage_configure_medium_event(u32 fd, u32 equeue_id, u32 c)
 {
-	// VSH subscribes to all media (fd=0) before opening the BD device.
-	// Announce the cold-boot disc once per emulation session, never per poll.
-	if (fd == 0 && equeue_id && has_xmb_disc())
+	// Subscribing to all media (fd=0) does not mean the drive is ready.
+	if (fd == 0 && has_xmb_disc())
 	{
-		const auto q = idm::get_unlocked<lv2_obj, lv2_event_queue>(equeue_id);
-		if (!q || q->type != SYS_PPU_QUEUE || q->size < 2)
+		shared_ptr<lv2_event_queue> q;
+		if (equeue_id)
 		{
-			return CELL_EINVAL;
+			q = idm::get_unlocked<lv2_obj, lv2_event_queue>(equeue_id);
+			if (!q || q->type != SYS_PPU_QUEUE || q->size < 2)
+			{
+				return CELL_EINVAL;
+			}
 		}
 
-		auto& announced = g_fxo->get<storage_manager>().xmb_disc_announced;
-		if (!announced.exchange(true))
+		auto& manager = g_fxo->get<storage_manager>();
+		std::lock_guard lock(manager.xmb_mutex);
+		if (manager.xmb_media_queue.get() != q.get())
 		{
-			constexpr u64 mounting = 7;
-			constexpr u64 inserted = 3;
-			constexpr u64 profile = u64{xmb_bdvd::ps3_bd} << 32;
-			if (q->send(0, mounting, 0, BDVD_DRIVE) || q->send(0, inserted, profile, BDVD_DRIVE))
-			{
-				announced = false;
-				sys_storage.warning("XMB: failed to queue BD insertion (queue=0x%x)", equeue_id);
-			}
-			else
-			{
-				sys_storage.notice("XMB: queued BD insertion (queue=0x%x)", equeue_id);
-			}
+			manager.xmb_media_queue = std::move(q);
+			manager.xmb_disc.mounting_sent = false;
+			sys_storage.notice("XMB: BD media listener changed (queue=0x%x)", equeue_id);
 		}
+		manager.notify_xmb_disc();
 		return CELL_OK;
 	}
 
