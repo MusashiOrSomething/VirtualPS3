@@ -4,9 +4,18 @@
 
 #include <array>
 #include <span>
+#include <string_view>
 
 namespace xmb_bdvd
 {
+	// Boot mounts precede storage_manager initialization. Runtime swaps also
+	// update media status and the existing Emulation menu.
+	bool mount_paths(std::string_view root, std::string_view game);
+	bool unmount_paths();
+	void start_session();
+	bool insert(std::string_view root, std::string_view game);
+	bool eject();
+
 	constexpr u8 ps3_bd = 0x71;
 	constexpr u64 get_profile = 0x11;
 	constexpr u64 atapi = 0x01;
@@ -58,19 +67,49 @@ namespace xmb_bdvd
 		return {};
 	}
 
-	// One pending change per cold boot, shared by all handles to this drive.
+	// One pending change per disc transition, shared by all handles to this drive.
 	// VSH polls for media with GET EVENT STATUS NOTIFICATION. Do not also
 	// inject unsolicited storage events into the media listener.
 	struct media_state
 	{
 		bool pending = true;
+		bool present = true;
+
+		constexpr void set_present(bool loaded)
+		{
+			if (present != loaded)
+			{
+				present = loaded;
+				pending = true;
+			}
+		}
 
 		constexpr reply prepare(u64 cmd, std::span<const u8> cdb, bool passive) const
 		{
 			auto result = identify(cmd, cdb);
+			if (!present)
+			{
+				if (cmd == get_profile)
+				{
+					result.bytes[3] = 0;
+				}
+				else if (result.media_poll)
+				{
+					result.bytes[5] = 0; // Tray closed, no media
+				}
+				else if (result.size && cdb[0] == 0x46)
+				{
+					result.bytes[6] = 0;
+					result.bytes[7] = 0;
+				}
+				else
+				{
+					return {};
+				}
+			}
 			if (result.media_poll && result.size == 8 && pending && !passive)
 			{
-				result.bytes[4] = 2; // MMC NewMedia
+				result.bytes[4] = present ? 2 : 3; // MMC NewMedia / MediaRemoval
 			}
 			return result;
 		}
@@ -78,7 +117,7 @@ namespace xmb_bdvd
 		// Commit only after the guest copy and any async completion succeed.
 		constexpr void complete(const reply& result)
 		{
-			if (result.media_poll && result.bytes[4] == 2)
+			if (result.media_poll && result.bytes[4] == (present ? 2 : 3))
 			{
 				pending = false;
 			}

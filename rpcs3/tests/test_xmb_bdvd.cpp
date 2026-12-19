@@ -144,3 +144,71 @@ TEST(XmbBdvd, IgnoresTruncatedAndUnsupportedCommands)
 	cdb[0] = 0x28; // READ(10)
 	EXPECT_EQ(xmb_bdvd::identify(1, cdb).size, 0u);
 }
+
+TEST(XmbBdvd, EmptyBootHasNoDiscOrSpuriousRemoval)
+{
+	xmb_bdvd::media_state drive{.pending = false, .present = false};
+	const auto empty = drive.prepare(1, media_poll, false);
+	EXPECT_EQ(empty.bytes, (decltype(empty.bytes){0, 6, 4, 0x10, 0, 0, 0, 0}));
+	const auto profile = drive.prepare(xmb_bdvd::get_profile, {}, false);
+	EXPECT_EQ(profile.size, 4u);
+	EXPECT_EQ(profile.bytes[3], 0);
+	std::array<u8, 10> cdb{0x46, 0, 0, 0, 0, 0, 0, 0, 8};
+	const auto config = drive.prepare(1, cdb, false);
+	EXPECT_EQ(config.bytes[6], 0);
+	EXPECT_EQ(config.bytes[7], 0);
+	cdb[0] = 0x51;
+	EXPECT_EQ(drive.prepare(1, cdb, false).size, 0u);
+	EXPECT_EQ(drive.prepare(1, {}, false).size, 0u);
+	drive.set_present(true);
+	EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 2);
+}
+
+TEST(XmbBdvd, RepeatedSwapsReportEachTransitionOnce)
+{
+	xmb_bdvd::media_state drive;
+	drive.complete(drive.prepare(1, media_poll, false));
+	for (u32 cycle = 0; cycle < 3; ++cycle)
+	{
+		drive.set_present(false);
+		const auto removed = drive.prepare(1, media_poll, false);
+		EXPECT_EQ(removed.bytes, (decltype(removed.bytes){0, 6, 4, 0x10, 3, 0, 0, 0}));
+		drive.complete(removed);
+		drive.set_present(false);
+		EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 0);
+
+		drive.set_present(true);
+		const auto inserted = drive.prepare(1, media_poll, false);
+		EXPECT_EQ(inserted.bytes[4], 2);
+		EXPECT_EQ(inserted.bytes[5], 2);
+		EXPECT_EQ(drive.prepare(xmb_bdvd::get_profile, {}, false).bytes[3], xmb_bdvd::ps3_bd);
+		drive.complete(inserted);
+		drive.set_present(true);
+		EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 0);
+	}
+}
+
+TEST(XmbBdvd, RemovalSurvivesShortAndPassivePolls)
+{
+	xmb_bdvd::media_state drive;
+	drive.set_present(false);
+	auto short_poll = media_poll;
+	short_poll[8] = 4;
+	drive.complete(drive.prepare(1, short_poll, false));
+	const auto passive = drive.prepare(1, media_poll, true);
+	EXPECT_EQ(passive.bytes[4], 0);
+	EXPECT_EQ(passive.bytes[5], 0);
+	drive.complete(passive);
+	EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 3);
+}
+
+TEST(XmbBdvd, SwapBetweenPollsReportsLatestDisc)
+{
+	xmb_bdvd::media_state drive;
+	drive.complete(drive.prepare(1, media_poll, false));
+	drive.set_present(false);
+	const auto removal = drive.prepare(1, media_poll, false);
+	drive.set_present(true);
+	drive.complete(removal);
+	EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 2);
+}

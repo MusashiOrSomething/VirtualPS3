@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "sys_sync.h"
 #include "sys_fs.h"
+#include "xmb_bdvd.h"
 #include "sys_memory.h"
 #include "util/asm.hpp"
 
@@ -299,6 +300,28 @@ bool ends_with_delim_dot_or_dotdot(std::string_view vpath)
 	return vpath.ends_with("/.") || vpath.ends_with("/..");
 }
 
+bool xmb_bdvd::mount_paths(std::string_view root, std::string_view game)
+{
+	std::lock_guard lock(g_mp_sys_dev_bdvd.mutex);
+	if (root.empty() || game.empty() || !vfs::get("/dev_bdvd").empty() || !vfs::mount("/dev_bdvd", root))
+	{
+		return false;
+	}
+
+	if (!vfs::mount("/dev_bdvd/PS3_GAME", game))
+	{
+		vfs::unmount("/dev_bdvd");
+		return false;
+	}
+	return true;
+}
+
+bool xmb_bdvd::unmount_paths()
+{
+	std::unique_lock lock(g_mp_sys_dev_bdvd.mutex, std::try_to_lock);
+	return lock.owns_lock() && !vfs::get("/dev_bdvd").empty() && vfs::unmount("/dev_bdvd");
+}
+
 lv2_fs_mount_info_map::lv2_fs_mount_info_map()
 {
 	for (auto mp = &g_mp_sys_dev_root; mp; mp = mp->next) // Scan and keep track of pre-mounted devices
@@ -313,7 +336,10 @@ lv2_fs_mount_info_map::lv2_fs_mount_info_map()
 				}
 			}
 		}
-		else if (mp == &g_mp_sys_dev_root || !vfs::get(mp->root).empty())
+		// Reserve a stable read-only entry even for an empty XMB drive. Open
+		// files can hold references to entries, so GUI swaps must not erase them.
+		else if (mp == &g_mp_sys_dev_root || !vfs::get(mp->root).empty() ||
+			(mp == &g_mp_sys_dev_bdvd && g_cfg.misc.start_xmb_on_boot && Emu.IsVsh()))
 		{
 			add(std::string(mp->root), mp, mp->device, mp->file_system, mp == &g_mp_sys_dev_flash); // /dev_flash is mounted in read only mode initially
 		}
@@ -352,6 +378,11 @@ const lv2_fs_mount_info& lv2_fs_mount_info_map::lookup(std::string_view path, bo
 
 	if (const auto iterator = map.find("/" + std::string{dev_root}); iterator != map.end())
 	{
+		if (iterator->second.mp == &g_mp_sys_dev_bdvd && g_cfg.misc.start_xmb_on_boot && Emu.IsVsh() && vfs::get("/dev_bdvd").empty())
+		{
+			return g_mi_sys_not_found;
+		}
+
 		constexpr std::string_view cell_fs_path = "CELL_FS_PATH:"sv;
 
 		const lv2_fs_mount_info* ret = nullptr;
@@ -383,8 +414,9 @@ const lv2_fs_mount_info& lv2_fs_mount_info_map::lookup(std::string_view path, bo
 
 u64 lv2_fs_mount_info_map::get_all(CellFsMountInfo* info, u64 len) const
 {
+	const bool empty_drive = g_cfg.misc.start_xmb_on_boot && Emu.IsVsh() && vfs::get("/dev_bdvd").empty();
 	if (!info)
-		return map.size();
+		return map.size() - (empty_drive && map.contains("/dev_bdvd"sv));
 
 	u64 count = 0;
 
@@ -392,6 +424,9 @@ u64 lv2_fs_mount_info_map::get_all(CellFsMountInfo* info, u64 len) const
 	{
 		if (count >= len)
 			break;
+
+		if (empty_drive && path == "/dev_bdvd")
+			continue;
 
 		strcpy_trunc(info[count].mount_path, path);
 		strcpy_trunc(info[count].filesystem, mount_info.file_system);
@@ -3861,7 +3896,7 @@ error_code sys_fs_mount(ppu_thread& ppu, vm::cptr<char> dev_name, vm::cptr<char>
 
 	if (g_fxo->get<lv2_fs_mount_info_map>().is_device_mounted(device_name))
 	{
-		// Let VSH claim the exact read-only mount prepared at XMB boot.
+		// Let VSH claim the exact read-only mount prepared by the XMB drive.
 		if (mp == &g_mp_sys_dev_bdvd && device_name == mp->device && path_sv == mp->root &&
 			filesystem == mp->file_system && g_cfg.misc.start_xmb_on_boot && Emu.IsVsh() && lock.try_lock() &&
 			g_fxo->get<lv2_fs_mount_info_map>().lookup(path_sv) == mp && !vfs::get(path_sv).empty())
@@ -3958,6 +3993,14 @@ error_code sys_fs_unmount(ppu_thread& ppu, vm::cptr<char> path, s32 unk1, s32 fo
 
 	if (mp == &g_mp_sys_no_device)
 		return {CELL_EINVAL, vpath};
+
+	if (mp == &g_mp_sys_dev_bdvd && g_cfg.misc.start_xmb_on_boot && Emu.IsVsh())
+	{
+		// Keep the entry alive and route unmount through the same drive state.
+		if (vpath != mp->root || !xmb_bdvd::eject())
+			return {CELL_EBUSY, vpath};
+		return CELL_OK;
+	}
 
 	if (mp == &g_mp_sys_dev_root || (!lock.try_lock() && !force))
 		return {CELL_EBUSY, vpath};

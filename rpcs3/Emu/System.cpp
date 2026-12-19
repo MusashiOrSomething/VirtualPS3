@@ -23,6 +23,7 @@
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/Utils/rsx_serde.hpp"
 #include "Emu/Cell/lv2/sys_process.h"
+#include "Emu/Cell/lv2/xmb_bdvd.h"
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "Emu/Cell/lv2/sys_prx.h"
 #include "Emu/Cell/lv2/sys_overlay.h"
@@ -2748,7 +2749,7 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				const auto id = psf::get_string(sfo, "TITLE_ID");
 				if (!id.empty() && psf::get_string(sfo, "CATEGORY") == "DG"sv &&
 					IsValidSfb(xmb_disc_dir + "PS3_DISC.SFB") && fs::is_file(xmb_disc_dir + "PS3_GAME/USRDIR/EBOOT.BIN") &&
-					vfs::mount("/dev_bdvd", xmb_disc_dir))
+					xmb_bdvd::mount_paths(xmb_disc_dir, xmb_disc_dir + "PS3_GAME/"))
 				{
 					sys_log.notice("XMB: mounted PS3 disc '%s' at /dev_bdvd", id);
 				}
@@ -2890,6 +2891,11 @@ void Emulator::Run(bool start_playtime)
 	ensure(IsReady() || GetStatus(false) == system_state::frozen);
 
 	g_emu_callbacks.on_run(start_playtime);
+
+	if (g_cfg.misc.start_xmb_on_boot && IsVsh())
+	{
+		xmb_bdvd::start_session();
+	}
 
 	m_pause_start_time = 0;
 	m_pause_amend_time = 0;
@@ -4979,6 +4985,15 @@ void Emulator::EjectDisc()
 		return;
 	}
 
+	if (g_cfg.misc.start_xmb_on_boot && IsVsh())
+	{
+		if (!xmb_bdvd::eject())
+		{
+			sys_log.warning("XMB: could not eject PS3 disc");
+		}
+		return;
+	}
+
 	if (vfs::get("/dev_bdvd").empty() && vfs::get("/dev_ps2disc").empty())
 	{
 		sys_log.error("Can not eject disc if both dev_bdvd and dev_ps2disc are not mounted!");
@@ -5025,6 +5040,33 @@ game_boot_result Emulator::InsertDisc(const std::string& path)
 	}
 
 	ensure(!disc_root.empty());
+
+	// VSH does not register cellGame swap callbacks. Keep the shell's
+	// title, SFO and boot paths intact when changing the virtual disc.
+	if (g_cfg.misc.start_xmb_on_boot && IsVsh())
+	{
+		if (disc_type != disc::disc_type::ps3)
+		{
+			return game_boot_result::unsupported_disc_type;
+		}
+
+		const std::string game = disc_root + ps3_game_dir + "/";
+		const auto sfo = psf::load_object(game + "PARAM.SFO");
+		const auto id = psf::get_string(sfo, "TITLE_ID");
+		if (id.empty() || psf::get_string(sfo, "CATEGORY") != "DG"sv ||
+			!IsValidSfb(disc_root + "PS3_DISC.SFB") || !fs::is_file(game + "USRDIR/EBOOT.BIN"))
+		{
+			return game_boot_result::invalid_file_or_folder;
+		}
+
+		if (!xmb_bdvd::insert(disc_root, game))
+		{
+			return game_boot_result::generic_error;
+		}
+
+		sys_log.notice("XMB: manually mounted PS3 disc '%s' at /dev_bdvd", id);
+		return game_boot_result::no_errors;
+	}
 
 	u32 type = CELL_GAME_DISCTYPE_OTHER;
 	std::string title_id;

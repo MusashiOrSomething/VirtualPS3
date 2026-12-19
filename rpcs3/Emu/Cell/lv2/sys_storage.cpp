@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "Emu/IdManager.h"
 #include "Emu/System.h"
+#include "Emu/emu_callbacks.h"
 #include "Emu/system_config.h"
 #include "Emu/VFS.h"
 
@@ -31,14 +32,14 @@ namespace
 		xmb_bdvd::media_state xmb_media;
 	};
 
-	bool has_xmb_disc()
+	bool has_xmb_drive()
 	{
-		return g_cfg.misc.start_xmb_on_boot && Emu.IsVsh() && !vfs::get("/dev_bdvd").empty();
+		return g_cfg.misc.start_xmb_on_boot && Emu.IsVsh();
 	}
 
 	shared_ptr<lv2_storage> get_xmb_drive(u32 fd)
 	{
-		if (has_xmb_disc())
+		if (has_xmb_drive())
 		{
 			if (auto handle = idm::get_unlocked<lv2_storage>(fd); handle && handle->device_id == BDVD_DRIVE)
 			{
@@ -68,6 +69,10 @@ namespace
 		const char* mode = std::getenv("VIRTUALPS3_XMB_PASSIVE");
 		const bool passive = mode && std::string_view(mode) == "1";
 		reply = media.prepare(cmd, cdb, passive);
+		if (!media.present && cmd == xmb_bdvd::atapi && cdb[0] == 0x51)
+		{
+			return CELL_ENXIO;
+		}
 		if (!reply.size)
 		{
 			sys_storage.notice("XMB: unhandled BD command 0x%llx (opcode=0x%x, outlen=0x%llx)", cmd, cdb[0], outlen);
@@ -102,6 +107,57 @@ namespace
 			sys_storage.notice("XMB: BD media poll completed (bytes=%u, event=0x%x, status=0x%x)", reply.size, reply.bytes[4], reply.bytes[5]);
 		}
 	}
+}
+
+static void update_xmb_disc_menu(bool loaded)
+{
+	g_emu_callbacks.enable_disc_eject(loaded);
+	g_emu_callbacks.enable_disc_insert(!loaded);
+}
+
+void xmb_bdvd::start_session()
+{
+	auto& manager = g_fxo->get<storage_manager>();
+	const bool loaded = !vfs::get("/dev_bdvd").empty();
+	manager.xmb_media = {.pending = loaded, .present = loaded};
+	update_xmb_disc_menu(loaded);
+	sys_storage.notice("XMB: manual BD controls enabled (disc present=%d)", loaded);
+}
+
+bool xmb_bdvd::insert(std::string_view root, std::string_view game)
+{
+	auto& manager = g_fxo->get<storage_manager>();
+	std::lock_guard lock(manager.xmb_mutex);
+	if (!has_xmb_drive() || !Emu.IsRunning() || manager.xmb_media.present || !mount_paths(root, game))
+	{
+		return false;
+	}
+
+	manager.xmb_media.set_present(true);
+	update_xmb_disc_menu(true);
+	sys_storage.notice("XMB: inserted PS3 disc, waiting for drive poll");
+	return true;
+}
+
+bool xmb_bdvd::eject()
+{
+	auto& manager = g_fxo->get<storage_manager>();
+	std::lock_guard lock(manager.xmb_mutex);
+	if (!has_xmb_drive() || !Emu.IsRunning() || !manager.xmb_media.present)
+	{
+		return false;
+	}
+
+	// Removing the VFS root also detaches PS3_GAME. Never delete host data.
+	if (!unmount_paths())
+	{
+		return false;
+	}
+
+	manager.xmb_media.set_present(false);
+	update_xmb_disc_menu(false);
+	sys_storage.notice("XMB: ejected PS3 disc, waiting for drive poll");
+	return true;
 }
 
 error_code sys_storage_open(u64 device, u64 mode, vm::ptr<u32> fd, u64 flags)
@@ -532,7 +588,7 @@ error_code sys_storage_configure_medium_event(u32 fd, u32 equeue_id, u32 c)
 {
 	// The mounted disc is reported through the drive's own poll response.
 	// Validate the listener without retaining it or sending synthetic events.
-	if (fd == 0 && has_xmb_disc())
+	if (fd == 0 && has_xmb_drive())
 	{
 		if (equeue_id)
 		{
