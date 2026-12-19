@@ -1,95 +1,85 @@
 #include <gtest/gtest.h>
 #include "Emu/Cell/lv2/xmb_bdvd.h"
 
-TEST(XmbBdvd, ProfileAloneNeverAnnouncesDuringStartup)
+namespace
 {
-	xmb_bdvd::boot_probe probe;
-	EXPECT_FALSE(probe.reconfigured());
-	probe.sent(xmb_bdvd::get_profile, false);
-	EXPECT_FALSE(probe.reconfigured());
-	EXPECT_FALSE(probe.reconfigured());
-	probe.sent(xmb_bdvd::atapi, false);
-	EXPECT_FALSE(probe.reconfigured());
-	probe.sent(0x20, true);
-	EXPECT_FALSE(probe.reconfigured());
+	constexpr std::array<u8, 10> media_poll{0x4a, 1, 0, 0, 0x10, 0, 0, 0, 8};
 }
 
-TEST(XmbBdvd, MenuQueryNeedsCompletedProfileOnSameProbe)
+TEST(XmbBdvd, FirstFullPollReportsNewMediaExactlyOnce)
 {
-	xmb_bdvd::boot_probe probe;
-	probe.sent(xmb_bdvd::atapi, true);
-	EXPECT_FALSE(probe.reconfigured());
-	probe.sent(xmb_bdvd::get_profile, true);
-	probe.sent(xmb_bdvd::atapi, true);
-	EXPECT_FALSE(probe.reconfigured());
+	xmb_bdvd::media_state drive;
+	const auto first = drive.prepare(1, media_poll, false);
+	EXPECT_EQ(first.size, 8u);
+	EXPECT_EQ(first.bytes, (decltype(first.bytes){0, 6, 4, 0x10, 2, 2, 0, 0}));
+	drive.complete(first);
 
-	xmb_bdvd::boot_probe other;
-	other.sent(xmb_bdvd::atapi, true);
-	EXPECT_FALSE(other.reconfigured());
-	probe.sent(xmb_bdvd::atapi, true);
-	EXPECT_TRUE(probe.reconfigured());
-	EXPECT_FALSE(probe.reconfigured());
-}
-
-TEST(XmbBdvd, WaitsForMenuQueryThenAnnouncesExactlyOnce)
-{
-	xmb_bdvd::boot_probe probe;
-	xmb_bdvd::insertion disc;
-	u32 events = 0;
-	const auto configure = [&]()
+	for (u32 i = 0; i < 3; ++i)
 	{
-		disc.ready = disc.ready || probe.reconfigured();
-		disc.notify([&](u64, u64) { ++events; return true; });
-	};
-	configure();
-	probe.sent(xmb_bdvd::get_profile, false);
-	configure();
-	configure();
-	EXPECT_EQ(events, 0u);
-	probe.sent(xmb_bdvd::atapi, true);
-	EXPECT_EQ(events, 0u);
-	configure();
-	configure();
-	EXPECT_EQ(events, 2u);
+		const auto next = drive.prepare(1, media_poll, false);
+		EXPECT_EQ(next.bytes, (decltype(next.bytes){0, 6, 4, 0x10, 0, 2, 0, 0}));
+		drive.complete(next);
+	}
 }
 
-TEST(XmbBdvd, WaitsForDriveAndAnnouncesOnlyOnce)
+TEST(XmbBdvd, ShortPollDoesNotConsumeNewMedia)
 {
-	xmb_bdvd::insertion disc;
-	u32 events = 0;
-	const auto send = [&](u64 event, u64 data)
+	xmb_bdvd::media_state drive;
+	auto cdb = media_poll;
+	for (u8 size = 0; size < 8; ++size)
 	{
-		EXPECT_EQ(event, events == 0 ? 7u : 3u);
-		EXPECT_EQ(data, events == 0 ? 0ull : 0x7100000000ull);
-		++events;
-		return true;
-	};
+		cdb[8] = size;
+		const auto result = drive.prepare(1, cdb, false);
+		EXPECT_EQ(result.size, size);
+		EXPECT_EQ(result.bytes[4], 0);
+		drive.complete(result);
+	}
 
-	disc.notify(send);
-	disc.notify(send);
-	EXPECT_EQ(events, 0u);
-	disc.ready = true;
-	disc.notify(send);
-	disc.notify(send);
-	EXPECT_EQ(events, 2u);
-	EXPECT_TRUE(disc.inserted);
+	cdb[7] = 1;
+	const auto full = drive.prepare(1, cdb, false);
+	EXPECT_EQ(full.size, 8u);
+	EXPECT_EQ(full.bytes[4], 2);
 }
 
-TEST(XmbBdvd, RetriesOnlyUnsentMediaEvents)
+TEST(XmbBdvd, UnrelatedDriveQueriesDoNotConsumeNewMedia)
 {
-	xmb_bdvd::insertion disc;
-	disc.ready = true;
-	disc.notify([](u64, u64) { return false; });
-	EXPECT_FALSE(disc.mounting_sent);
-	disc.notify([](u64 event, u64) { return event == 7; });
-	EXPECT_TRUE(disc.mounting_sent);
-	EXPECT_FALSE(disc.inserted);
-	disc.notify([](u64 event, u64)
+	xmb_bdvd::media_state drive;
+	drive.complete(drive.prepare(xmb_bdvd::get_profile, {}, false));
+	auto cdb = media_poll;
+	cdb[4] = 0;
+	drive.complete(drive.prepare(1, cdb, false));
+	cdb[0] = 0x46;
+	drive.complete(drive.prepare(1, cdb, false));
+	cdb[0] = 0x51;
+	cdb[1] = 0;
+	drive.complete(drive.prepare(1, cdb, false));
+	EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 2);
+}
+
+TEST(XmbBdvd, RetryUntilDeliveredAndResetOnColdBoot)
+{
+	xmb_bdvd::media_state drive;
+	const auto failed = drive.prepare(1, media_poll, false);
+	EXPECT_EQ(failed.bytes[4], 2);
+	// A failed guest write or full completion queue skips complete().
+	const auto retry = drive.prepare(1, media_poll, false);
+	EXPECT_EQ(retry.bytes, failed.bytes);
+	drive.complete(retry);
+	EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 0);
+	xmb_bdvd::media_state next_boot;
+	EXPECT_EQ(next_boot.prepare(1, media_poll, false).bytes[4], 2);
+}
+
+TEST(XmbBdvd, PassiveModeKeepsDiscPresentWithoutMediaChange)
+{
+	xmb_bdvd::media_state drive;
+	for (u32 i = 0; i < 2; ++i)
 	{
-		EXPECT_EQ(event, 3u);
-		return true;
-	});
-	EXPECT_TRUE(disc.inserted);
+		const auto result = drive.prepare(1, media_poll, true);
+		EXPECT_EQ(result.bytes, (decltype(result.bytes){0, 6, 4, 0x10, 0, 2, 0, 0}));
+		drive.complete(result);
+	}
+	EXPECT_TRUE(drive.pending);
 }
 
 TEST(XmbBdvd, ProfileIsBigEndian)

@@ -11,72 +11,11 @@ namespace xmb_bdvd
 	constexpr u64 get_profile = 0x11;
 	constexpr u64 atapi = 0x01;
 
-	// The initial GET PROFILE runs during media database initialization.
-	// Wait for a separate drive request from the running shell. VSH follows
-	// each async command with another configuration of the same queue.
-	struct boot_probe
-	{
-		enum class phase { idle, profile_sent, waiting_for_menu, query_sent };
-		phase state = phase::idle;
-
-		void sent(u64 cmd, bool menu_started)
-		{
-			if (cmd == get_profile)
-			{
-				state = phase::profile_sent;
-			}
-			else if (cmd == atapi && menu_started && state == phase::waiting_for_menu)
-			{
-				state = phase::query_sent;
-			}
-		}
-
-		bool reconfigured()
-		{
-			if (state == phase::query_sent)
-			{
-				state = phase::idle;
-				return true;
-			}
-			if (state == phase::profile_sent)
-			{
-				state = phase::waiting_for_menu;
-			}
-			return false;
-		}
-	};
-
-	// A cold-boot disc is announced once. A full queue can accept the
-	// mounting event but reject the insertion, so remember each separately.
-	struct insertion
-	{
-		bool ready = false;
-		bool mounting_sent = false;
-		bool inserted = false;
-
-		template <typename Send>
-		void notify(Send send)
-		{
-			if (!ready || inserted)
-			{
-				return;
-			}
-
-			if (!mounting_sent)
-			{
-				mounting_sent = send(7, 0);
-			}
-			if (mounting_sent)
-			{
-				inserted = send(3, u64{ps3_bd} << 32);
-			}
-		}
-	};
-
 	struct reply
 	{
 		alignas(8) std::array<u8, 34> bytes{};
 		u32 size = 0;
+		bool media_poll = false;
 	};
 
 	// A folder-backed disc has no raw sectors. Only answer identification
@@ -103,8 +42,8 @@ namespace xmb_bdvd
 		case 0x4a: // GET EVENT STATUS NOTIFICATION: polled media class
 			if ((cdb[1] & 1) && (cdb[4] & 0x10))
 			{
-				// Tray closed, media present. Polling is not a new insertion.
-				return {{0, 6, 4, 0x10, 0, 2, 0, 0}, size};
+				// Closed tray with media present. See media_state for the event code.
+				return {{0, 6, 4, 0x10, 0, 2, 0, 0}, size, true};
 			}
 			break;
 		case 0x51: // READ DISC INFORMATION, standard data only
@@ -118,4 +57,31 @@ namespace xmb_bdvd
 		}
 		return {};
 	}
+
+	// One pending change per cold boot, shared by all handles to this drive.
+	// VSH polls for media with GET EVENT STATUS NOTIFICATION. Do not also
+	// inject unsolicited storage events into the media listener.
+	struct media_state
+	{
+		bool pending = true;
+
+		constexpr reply prepare(u64 cmd, std::span<const u8> cdb, bool passive) const
+		{
+			auto result = identify(cmd, cdb);
+			if (result.media_poll && result.size == 8 && pending && !passive)
+			{
+				result.bytes[4] = 2; // MMC NewMedia
+			}
+			return result;
+		}
+
+		// Commit only after the guest copy and any async completion succeed.
+		constexpr void complete(const reply& result)
+		{
+			if (result.media_poll && result.bytes[4] == 2)
+			{
+				pending = false;
+			}
+		}
+	};
 }
