@@ -1,6 +1,58 @@
 #include <gtest/gtest.h>
 #include "Emu/Cell/lv2/xmb_bdvd.h"
 
+TEST(XmbBdvd, ProfileAloneNeverAnnouncesDuringStartup)
+{
+	xmb_bdvd::boot_probe probe;
+	EXPECT_FALSE(probe.reconfigured());
+	probe.sent(xmb_bdvd::get_profile, false);
+	EXPECT_FALSE(probe.reconfigured());
+	EXPECT_FALSE(probe.reconfigured());
+	probe.sent(xmb_bdvd::atapi, false);
+	EXPECT_FALSE(probe.reconfigured());
+	probe.sent(0x20, true);
+	EXPECT_FALSE(probe.reconfigured());
+}
+
+TEST(XmbBdvd, MenuQueryNeedsCompletedProfileOnSameProbe)
+{
+	xmb_bdvd::boot_probe probe;
+	probe.sent(xmb_bdvd::atapi, true);
+	EXPECT_FALSE(probe.reconfigured());
+	probe.sent(xmb_bdvd::get_profile, true);
+	probe.sent(xmb_bdvd::atapi, true);
+	EXPECT_FALSE(probe.reconfigured());
+
+	xmb_bdvd::boot_probe other;
+	other.sent(xmb_bdvd::atapi, true);
+	EXPECT_FALSE(other.reconfigured());
+	probe.sent(xmb_bdvd::atapi, true);
+	EXPECT_TRUE(probe.reconfigured());
+	EXPECT_FALSE(probe.reconfigured());
+}
+
+TEST(XmbBdvd, WaitsForMenuQueryThenAnnouncesExactlyOnce)
+{
+	xmb_bdvd::boot_probe probe;
+	xmb_bdvd::insertion disc;
+	u32 events = 0;
+	const auto configure = [&]()
+	{
+		disc.ready = disc.ready || probe.reconfigured();
+		disc.notify([&](u64, u64) { ++events; return true; });
+	};
+	configure();
+	probe.sent(xmb_bdvd::get_profile, false);
+	configure();
+	configure();
+	EXPECT_EQ(events, 0u);
+	probe.sent(xmb_bdvd::atapi, true);
+	EXPECT_EQ(events, 0u);
+	configure();
+	configure();
+	EXPECT_EQ(events, 2u);
+}
+
 TEST(XmbBdvd, WaitsForDriveAndAnnouncesOnlyOnce)
 {
 	xmb_bdvd::insertion disc;

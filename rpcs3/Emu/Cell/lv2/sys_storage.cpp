@@ -7,18 +7,29 @@
 #include "Emu/Cell/ErrorCodes.h"
 #include "sys_event.h"
 #include "sys_fs.h"
+#include "sys_prx.h"
 #include "util/shared_ptr.hpp"
 
 #include "sys_storage.h"
 #include "xmb_bdvd.h"
 
+#include <cstdlib>
 #include <mutex>
 #include <optional>
+#include <string_view>
 
 LOG_CHANNEL(sys_storage);
 
 namespace
 {
+	bool xmb_menu_started()
+	{
+		return idm::select<lv2_obj, lv2_prx>([](u32, lv2_prx& prx)
+		{
+			return prx.state == PRX_STATE_STARTED && prx.name == "explore_plugin.sprx";
+		}).ret;
+	}
+
 	struct storage_manager
 	{
 		// This is probably wrong and should be assigned per fd or something
@@ -29,7 +40,15 @@ namespace
 		shared_ptr<lv2_event_queue> xmb_media_queue;
 		shared_ptr<lv2_storage> xmb_profile_drive;
 		shared_ptr<lv2_event_queue> xmb_profile_queue;
+		xmb_bdvd::boot_probe xmb_probe;
 		xmb_bdvd::insertion xmb_disc;
+
+		void reset_xmb_probe()
+		{
+			xmb_profile_drive.reset();
+			xmb_profile_queue.reset();
+			xmb_probe = {};
+		}
 
 		// Called with xmb_mutex held. Never send media events to the
 		// asynchronous command queue in place of the media listener.
@@ -47,7 +66,7 @@ namespace
 
 			if (xmb_disc.inserted)
 			{
-				sys_storage.notice("XMB: queued BD insertion after drive probe (queue=0x%x)", xmb_media_queue->id);
+				sys_storage.notice("XMB: queued BD insertion after menu query (queue=0x%x)", xmb_media_queue->id);
 			}
 			else
 			{
@@ -230,14 +249,27 @@ error_code sys_storage_async_configure(u32 fd, u32 io_buf, u32 equeue_id, u32 un
 			std::lock_guard lock(manager.xmb_mutex);
 			drive->xmb_queue_id = equeue_id;
 
-			// VSH configures the drive again after consuming the GET PROFILE
-			// completion. Registration alone can precede even sys_storage_open.
-			if (manager.xmb_profile_drive.get() == drive.get() && manager.xmb_profile_queue.get() == queue.get())
+			if (manager.xmb_profile_drive.get() == drive.get())
 			{
-				manager.xmb_profile_drive.reset();
-				manager.xmb_profile_queue.reset();
-				manager.xmb_disc.ready = true;
-				sys_storage.notice("XMB: BD drive probe finished (fd=0x%x, queue=0x%x)", fd, equeue_id);
+				if (manager.xmb_profile_queue.get() != queue.get())
+				{
+					manager.reset_xmb_probe();
+				}
+				else if (manager.xmb_probe.reconfigured())
+				{
+					manager.reset_xmb_probe();
+					// Diagnostic control for one process. Keep the mount and drive
+					// replies identical, suppress only the unsolicited media events.
+					const char* passive = std::getenv("VIRTUALPS3_XMB_PASSIVE");
+					if (passive && std::string_view(passive) == "1")
+					{
+						sys_storage.notice("XMB: passive mode, skipping BD insertion notification");
+					}
+					else
+					{
+						manager.xmb_disc.ready = true;
+					}
+				}
 			}
 			manager.notify_xmb_disc();
 			return CELL_OK;
@@ -281,6 +313,16 @@ error_code sys_storage_async_send_device_command(u32 dev_handle, u64 cmd, vm::pt
 		{
 			manager.xmb_profile_drive = drive;
 			manager.xmb_profile_queue = q;
+			manager.xmb_probe.sent(cmd, false);
+			sys_storage.notice("XMB: BD profile sent, waiting for menu query (fd=0x%x)", dev_handle);
+		}
+		else if (cmd == xmb_bdvd::atapi && manager.xmb_profile_drive.get() == drive.get() && manager.xmb_profile_queue.get() == q.get())
+		{
+			// The request itself marks progress even if the opcode still uses
+			// the upstream stub. Do not change the command's completion status.
+			const bool menu_started = xmb_menu_started();
+			manager.xmb_probe.sent(cmd, menu_started);
+			sys_storage.notice("XMB: BD query (fd=0x%x, menu_started=%d, handled=%d)", dev_handle, menu_started, status.has_value());
 		}
 		return CELL_OK;
 	}

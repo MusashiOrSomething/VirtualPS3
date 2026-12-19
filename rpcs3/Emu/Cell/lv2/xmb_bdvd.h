@@ -11,6 +11,41 @@ namespace xmb_bdvd
 	constexpr u64 get_profile = 0x11;
 	constexpr u64 atapi = 0x01;
 
+	// The initial GET PROFILE runs during media database initialization.
+	// Wait for a separate drive request from the running shell. VSH follows
+	// each async command with another configuration of the same queue.
+	struct boot_probe
+	{
+		enum class phase { idle, profile_sent, waiting_for_menu, query_sent };
+		phase state = phase::idle;
+
+		void sent(u64 cmd, bool menu_started)
+		{
+			if (cmd == get_profile)
+			{
+				state = phase::profile_sent;
+			}
+			else if (cmd == atapi && menu_started && state == phase::waiting_for_menu)
+			{
+				state = phase::query_sent;
+			}
+		}
+
+		bool reconfigured()
+		{
+			if (state == phase::query_sent)
+			{
+				state = phase::idle;
+				return true;
+			}
+			if (state == phase::profile_sent)
+			{
+				state = phase::waiting_for_menu;
+			}
+			return false;
+		}
+	};
+
 	// A cold-boot disc is announced once. A full queue can accept the
 	// mounting event but reject the insertion, so remember each separately.
 	struct insertion
