@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include "Emu/Cell/lv2/xmb_bdvd.h"
+#include "Emu/Cell/lv2/xmb_core_probe.h"
+#include <map>
 
 namespace
 {
@@ -213,48 +215,113 @@ TEST(XmbBdvd, SwapBetweenPollsReportsLatestDisc)
 	EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 2);
 }
 
-TEST(XmbBdvd, ManualInsertRequiresCompletedFullMediaPoll)
+namespace
 {
-	xmb_bdvd::media_state drive{.pending = false, .present = false};
-	drive.complete(drive.prepare(xmb_bdvd::get_profile, {}, false));
-	auto short_poll = media_poll;
-	short_poll[8] = 4;
-	drive.complete(drive.prepare(1, short_poll, false));
-	const auto full = drive.prepare(1, media_poll, false);
-	EXPECT_FALSE(drive.polled);
-	drive.complete(full);
-	EXPECT_TRUE(drive.insert_manually(false));
-	EXPECT_FALSE(drive.insert_manually(false));
-	EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 2);
-}
-
-TEST(XmbBdvd, StartupAndEarlyInsertionStayPollOnly)
-{
-	xmb_bdvd::media_state drive;
-	drive.complete(drive.prepare(1, media_poll, false));
-	EXPECT_FALSE(drive.insert_manually(false));
-	drive = {.pending = false, .present = false};
-	EXPECT_FALSE(drive.insert_manually(false));
-	const auto first = drive.prepare(1, media_poll, false);
-	EXPECT_EQ(first.bytes[4], 2);
-	drive.complete(first);
-	EXPECT_FALSE(drive.insert_manually(false));
-	EXPECT_FALSE(drive.pending);
-}
-
-TEST(XmbBdvd, OnlyNewManualInsertsRequestNotification)
-{
-	xmb_bdvd::media_state drive;
-	drive.complete(drive.prepare(1, media_poll, false));
-	drive.set_present(false);
-	EXPECT_FALSE(drive.insert_manually(true));
-	EXPECT_TRUE(drive.present);
-	EXPECT_FALSE(drive.insert_manually(false));
-	for (u32 cycle = 0; cycle < 3; ++cycle)
+	// Synthetic TOC-relative getter and storage call site. Use disjoint
+	// addresses to catch any assumption about the firmware load address.
+	struct core_fixture
 	{
-		drive.set_present(false);
-		EXPECT_TRUE(drive.insert_manually(false));
-		EXPECT_FALSE(drive.insert_manually(false));
-		EXPECT_TRUE(drive.pending);
+		std::map<u32, u32> words{
+			{0x100, 0x400}, {0x104, 0x2000}, {0x108, 0x300}, {0x10c, 0x2000},
+			{0x400, 0x8062fff0}, {0x404, 0x4e800020}, {0x1ff0, 0x3000},
+			{0x344, 0x480000bd}, {0x348, 0x8123002c}, {0x35c, 0x80090068},
+			{0x302c, 0x4000}, {0x4068, 1}
+		};
+
+		xmb_bdvd::core_snapshot snapshot() const
+		{
+			return xmb_bdvd::inspect_core(0x100, 0x108, [this](u32 address, u32& value)
+			{
+				const auto it = words.find(address);
+				if (it == words.end())
+				{
+					return false;
+				}
+				value = it->second;
+				return true;
+			});
+		}
+
+		std::string_view status() const
+		{
+			return snapshot().status;
+		}
+	};
+}
+
+TEST(XmbBdvd, DistinguishesNullAndUnreadableCore)
+{
+	core_fixture fixture;
+	fixture.words[0x1ff0] = 0;
+	EXPECT_EQ(fixture.status(), "null core");
+	fixture.words.erase(0x1ff0);
+	EXPECT_EQ(fixture.status(), "getter load unreadable");
+	fixture.words.erase(0x100);
+	EXPECT_EQ(fixture.status(), "getter unavailable");
+}
+
+TEST(XmbBdvd, ObservesStorageChainWithoutWriting)
+{
+	core_fixture fixture;
+	const auto before = fixture.words;
+	EXPECT_EQ(fixture.status(), "chain readable, field nonzero");
+	EXPECT_EQ(fixture.snapshot().loads, 1u);
+	EXPECT_EQ(fixture.words, before);
+	fixture.words[0x4068] = 0;
+	EXPECT_EQ(fixture.status(), "chain readable, field zero");
+	fixture.words.erase(0x4068);
+	EXPECT_EQ(fixture.status(), "storage field unreadable");
+	fixture.words[0x302c] = 0;
+	EXPECT_EQ(fixture.status(), "null storage slot");
+	fixture.words.erase(0x302c);
+	EXPECT_EQ(fixture.status(), "core field unreadable");
+}
+
+TEST(XmbBdvd, RejectsDifferentStorageLayout)
+{
+	for (const u32 address : {0x10cu, 0x344u, 0x348u, 0x35cu})
+	{
+		core_fixture fixture;
+		fixture.words[address] ^= 4;
+		EXPECT_EQ(fixture.status(), "core nonzero, unrecognized storage layout");
 	}
+}
+
+TEST(XmbBdvd, NeverFollowsCallsOrGuessesAnUnknownReturn)
+{
+	core_fixture fixture;
+	fixture.words[0x400] = 0x48000005;
+	EXPECT_EQ(fixture.status(), "unsupported getter");
+	fixture.words[0x400] = 0x80640004;
+	EXPECT_EQ(fixture.status(), "caller-dependent getter");
+	fixture.words[0x400] = 0x4e800020;
+	EXPECT_EQ(fixture.status(), "unknown return");
+	for (u32 i = 0; i < 12; ++i)
+	{
+		fixture.words[0x400 + i * 4] = 0x60000000;
+	}
+	EXPECT_EQ(fixture.status(), "getter limit");
+}
+
+TEST(XmbBdvd, RejectsMisalignedAndWrappingReads)
+{
+	core_fixture fixture;
+	fixture.words[0x1ff0] = 0xfffffffcu;
+	fixture.words[0x28] = 0x4000;
+	EXPECT_EQ(fixture.status(), "core field unreadable");
+	fixture.words[0x100] = 0x401;
+	EXPECT_EQ(fixture.status(), "getter unreadable");
+}
+
+TEST(XmbBdvd, ChecksLowWordOfBigEndianTocPointer)
+{
+	core_fixture fixture;
+	fixture.words[0x400] = 0xe922fff0; // ld r9,-16(r2)
+	fixture.words[0x404] = 0x79230020; // clrldi r3,r9,32
+	fixture.words[0x408] = 0x4e800020;
+	fixture.words[0x1ff0] = 0;
+	fixture.words[0x1ff4] = 0x3000;
+	EXPECT_EQ(fixture.status(), "chain readable, field nonzero");
+	fixture.words[0x400] |= 1; // update form
+	EXPECT_EQ(fixture.status(), "unsupported getter");
 }

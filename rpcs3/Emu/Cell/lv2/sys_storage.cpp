@@ -12,6 +12,7 @@
 
 #include "sys_storage.h"
 #include "xmb_bdvd.h"
+#include "xmb_core_probe.h"
 
 #include <cstdlib>
 #include <mutex>
@@ -19,6 +20,8 @@
 #include <string_view>
 
 LOG_CHANNEL(sys_storage);
+
+extern u32 ppu_get_exported_func_addr(u32 fnid, const std::string& module_name);
 
 namespace
 {
@@ -30,15 +33,26 @@ namespace
 		// Serialize both command paths through delivery of the poll response.
 		std::mutex xmb_mutex;
 		xmb_bdvd::media_state xmb_media;
-		// Separate from each drive handle's async command completion queue.
-		u32 xmb_listener_id = 0;
-		shared_ptr<lv2_event_queue> xmb_listener;
+		bool sampled_poll = false;
 	};
 
-	bool xmb_passive()
+	void trace_xmb_core(const char* stage)
 	{
-		const char* mode = std::getenv("VIRTUALPS3_XMB_PASSIVE");
-		return mode && std::string_view(mode) == "1";
+		const u32 getter = ppu_get_exported_func_addr(0x16fa740a, "x3"); // xCore_GetInterface
+		const u32 storage = ppu_get_exported_func_addr(0xcb1d791d, "x3"); // StorageDriverAccess
+		const auto sample = xmb_bdvd::inspect_core(getter, storage, [](u32 address, u32& value)
+		{
+			be_t<u32> data{};
+			if (!vm::try_access(address, &data, sizeof(data), false))
+			{
+				return false;
+			}
+			value = data;
+			return true;
+		});
+
+		sys_storage.notice("XMB: xCore snapshot (%s): %s (getter=%d, storage=%d, steps=%u, opcode=%u, loads=%u)",
+			stage, sample.status, getter != 0, storage != 0, sample.steps, sample.opcode, sample.loads);
 	}
 
 	bool has_xmb_drive()
@@ -75,7 +89,8 @@ namespace
 			}
 		}
 
-		const bool passive = xmb_passive();
+		const char* mode = std::getenv("VIRTUALPS3_XMB_PASSIVE");
+		const bool passive = mode && std::string_view(mode) == "1";
 		reply = media.prepare(cmd, cdb, passive);
 		if (!media.present && cmd == xmb_bdvd::atapi && cdb[0] == 0x51)
 		{
@@ -112,38 +127,13 @@ namespace
 		if (reply.media_poll)
 		{
 			manager.xmb_media.complete(reply);
+			if (!manager.sampled_poll && reply.size == 8)
+			{
+				manager.sampled_poll = true;
+				trace_xmb_core("first poll");
+			}
 			sys_storage.notice("XMB: BD media poll completed (bytes=%u, event=0x%x, status=0x%x)", reply.size, reply.bytes[4], reply.bytes[5]);
 		}
-	}
-
-	// Called only after a manual mount, with xmb_mutex held. Never signal on
-	// listener registration, drive queries or the initial VSH mount.
-	void notify_xmb_insert(storage_manager& manager)
-	{
-		const u32 id = manager.xmb_listener_id;
-		if (!id)
-		{
-			sys_storage.notice("XMB: manual BD insert without a listener, polling only");
-			return;
-		}
-
-		const auto queue = idm::get_unlocked<lv2_obj, lv2_event_queue>(id);
-		if (!queue || queue.get() != manager.xmb_listener.get())
-		{
-			sys_storage.warning("XMB: discarded stale BD listener (queue=0x%x)", id);
-			manager.xmb_listener.reset();
-			manager.xmb_listener_id = 0;
-			return;
-		}
-
-		// Only the insertion event. Do not replay the mounting/insertion pair
-		// that triggered a MediaDetect fault during VSH startup.
-		if (const auto error = queue->send(0, 3, u64{xmb_bdvd::ps3_bd} << 32, BDVD_DRIVE))
-		{
-			sys_storage.warning("XMB: manual BD notification failed (queue=0x%x, error=0x%x), polling only", id, +error);
-			return;
-		}
-		sys_storage.notice("XMB: queued manual BD insertion (queue=0x%x, event=3, profile=0x%x)", id, xmb_bdvd::ps3_bd);
 	}
 }
 
@@ -157,8 +147,7 @@ void xmb_bdvd::start_session()
 {
 	auto& manager = g_fxo->get<storage_manager>();
 	std::lock_guard lock(manager.xmb_mutex);
-	manager.xmb_listener_id = 0;
-	manager.xmb_listener.reset();
+	manager.sampled_poll = false;
 	const bool loaded = !vfs::get("/dev_bdvd").empty();
 	manager.xmb_media = {.pending = loaded, .present = loaded};
 	update_xmb_disc_menu(loaded);
@@ -174,17 +163,12 @@ bool xmb_bdvd::insert(std::string_view root, std::string_view game)
 		return false;
 	}
 
-	const bool passive = xmb_passive();
-	const bool notify = manager.xmb_media.insert_manually(passive);
+	manager.xmb_media.set_present(true);
 	update_xmb_disc_menu(true);
-	if (notify)
-	{
-		notify_xmb_insert(manager);
-	}
-	else
-	{
-		sys_storage.notice("XMB: manual BD insert, polling only (polled=%d, passive=%d)", manager.xmb_media.polled, passive);
-	}
+	// A single event 3 also freezes MediaDetect. Keep the mount available
+	// to normal drive queries without waking the crashing thread.
+	trace_xmb_core("insert");
+	sys_storage.notice("XMB: inserted PS3 disc, polling only (manual notification disabled)");
 	return true;
 }
 
@@ -204,6 +188,7 @@ bool xmb_bdvd::eject()
 	}
 
 	manager.xmb_media.set_present(false);
+	trace_xmb_core("eject");
 	update_xmb_disc_menu(false);
 	sys_storage.notice("XMB: ejected PS3 disc, waiting for drive poll");
 	return true;
@@ -635,23 +620,21 @@ error_code sys_storage_report_devices(u32 storages, u32 start, u32 devices, vm::
 
 error_code sys_storage_configure_medium_event(u32 fd, u32 equeue_id, u32 c)
 {
+	// The mounted disc is reported through the drive's own poll response.
+	// Validate the listener without retaining it or sending synthetic events.
 	if (fd == 0 && has_xmb_drive())
 	{
-		auto& manager = g_fxo->get<storage_manager>();
-		std::lock_guard lock(manager.xmb_mutex);
-		shared_ptr<lv2_event_queue> q;
 		if (equeue_id)
 		{
-			q = idm::get_unlocked<lv2_obj, lv2_event_queue>(equeue_id);
+			const auto q = idm::get_unlocked<lv2_obj, lv2_event_queue>(equeue_id);
 			if (!q || q->type != SYS_PPU_QUEUE)
 			{
 				return CELL_EINVAL;
 			}
+			trace_xmb_core("listener");
 		}
 
-		manager.xmb_listener = std::move(q);
-		manager.xmb_listener_id = equeue_id;
-		sys_storage.notice("XMB: BD listener configured (queue=0x%x, manual insert only)", equeue_id);
+		sys_storage.notice("XMB: BD listener configured (queue=0x%x, polled media only)", equeue_id);
 		return CELL_OK;
 	}
 
