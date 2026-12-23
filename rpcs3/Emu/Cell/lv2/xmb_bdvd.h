@@ -68,12 +68,13 @@ namespace xmb_bdvd
 	}
 
 	// One pending change per disc transition, shared by all handles to this drive.
-	// VSH polls for media with GET EVENT STATUS NOTIFICATION. Do not also
-	// inject unsolicited storage events into the media listener.
+	// Startup is poll-only. A complete poll arms subsequent manual inserts,
+	// but never delivers an earlier insertion retroactively.
 	struct media_state
 	{
 		bool pending = true;
 		bool present = true;
+		bool polled = false;
 
 		constexpr void set_present(bool loaded)
 		{
@@ -82,6 +83,15 @@ namespace xmb_bdvd
 				present = loaded;
 				pending = true;
 			}
+		}
+
+		// The return value requests one listener notification. Keep the MMC
+		// change pending independently until the guest reads it.
+		[[nodiscard]] constexpr bool insert_manually(bool passive)
+		{
+			const bool notify = !present && polled && !passive;
+			set_present(true);
+			return notify;
 		}
 
 		constexpr reply prepare(u64 cmd, std::span<const u8> cdb, bool passive) const
@@ -117,7 +127,12 @@ namespace xmb_bdvd
 		// Commit only after the guest copy and any async completion succeed.
 		constexpr void complete(const reply& result)
 		{
-			if (result.media_poll && result.bytes[4] == (present ? 2 : 3))
+			if (!result.media_poll || result.size != 8)
+			{
+				return;
+			}
+			polled = true;
+			if (result.bytes[4] == (present ? 2 : 3))
 			{
 				pending = false;
 			}

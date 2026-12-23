@@ -30,7 +30,16 @@ namespace
 		// Serialize both command paths through delivery of the poll response.
 		std::mutex xmb_mutex;
 		xmb_bdvd::media_state xmb_media;
+		// Separate from each drive handle's async command completion queue.
+		u32 xmb_listener_id = 0;
+		shared_ptr<lv2_event_queue> xmb_listener;
 	};
+
+	bool xmb_passive()
+	{
+		const char* mode = std::getenv("VIRTUALPS3_XMB_PASSIVE");
+		return mode && std::string_view(mode) == "1";
+	}
 
 	bool has_xmb_drive()
 	{
@@ -66,8 +75,7 @@ namespace
 			}
 		}
 
-		const char* mode = std::getenv("VIRTUALPS3_XMB_PASSIVE");
-		const bool passive = mode && std::string_view(mode) == "1";
+		const bool passive = xmb_passive();
 		reply = media.prepare(cmd, cdb, passive);
 		if (!media.present && cmd == xmb_bdvd::atapi && cdb[0] == 0x51)
 		{
@@ -107,6 +115,36 @@ namespace
 			sys_storage.notice("XMB: BD media poll completed (bytes=%u, event=0x%x, status=0x%x)", reply.size, reply.bytes[4], reply.bytes[5]);
 		}
 	}
+
+	// Called only after a manual mount, with xmb_mutex held. Never signal on
+	// listener registration, drive queries or the initial VSH mount.
+	void notify_xmb_insert(storage_manager& manager)
+	{
+		const u32 id = manager.xmb_listener_id;
+		if (!id)
+		{
+			sys_storage.notice("XMB: manual BD insert without a listener, polling only");
+			return;
+		}
+
+		const auto queue = idm::get_unlocked<lv2_obj, lv2_event_queue>(id);
+		if (!queue || queue.get() != manager.xmb_listener.get())
+		{
+			sys_storage.warning("XMB: discarded stale BD listener (queue=0x%x)", id);
+			manager.xmb_listener.reset();
+			manager.xmb_listener_id = 0;
+			return;
+		}
+
+		// Only the insertion event. Do not replay the mounting/insertion pair
+		// that triggered a MediaDetect fault during VSH startup.
+		if (const auto error = queue->send(0, 3, u64{xmb_bdvd::ps3_bd} << 32, BDVD_DRIVE))
+		{
+			sys_storage.warning("XMB: manual BD notification failed (queue=0x%x, error=0x%x), polling only", id, +error);
+			return;
+		}
+		sys_storage.notice("XMB: queued manual BD insertion (queue=0x%x, event=3, profile=0x%x)", id, xmb_bdvd::ps3_bd);
+	}
 }
 
 static void update_xmb_disc_menu(bool loaded)
@@ -118,6 +156,9 @@ static void update_xmb_disc_menu(bool loaded)
 void xmb_bdvd::start_session()
 {
 	auto& manager = g_fxo->get<storage_manager>();
+	std::lock_guard lock(manager.xmb_mutex);
+	manager.xmb_listener_id = 0;
+	manager.xmb_listener.reset();
 	const bool loaded = !vfs::get("/dev_bdvd").empty();
 	manager.xmb_media = {.pending = loaded, .present = loaded};
 	update_xmb_disc_menu(loaded);
@@ -133,9 +174,17 @@ bool xmb_bdvd::insert(std::string_view root, std::string_view game)
 		return false;
 	}
 
-	manager.xmb_media.set_present(true);
+	const bool passive = xmb_passive();
+	const bool notify = manager.xmb_media.insert_manually(passive);
 	update_xmb_disc_menu(true);
-	sys_storage.notice("XMB: inserted PS3 disc, waiting for drive poll");
+	if (notify)
+	{
+		notify_xmb_insert(manager);
+	}
+	else
+	{
+		sys_storage.notice("XMB: manual BD insert, polling only (polled=%d, passive=%d)", manager.xmb_media.polled, passive);
+	}
 	return true;
 }
 
@@ -586,20 +635,23 @@ error_code sys_storage_report_devices(u32 storages, u32 start, u32 devices, vm::
 
 error_code sys_storage_configure_medium_event(u32 fd, u32 equeue_id, u32 c)
 {
-	// The mounted disc is reported through the drive's own poll response.
-	// Validate the listener without retaining it or sending synthetic events.
 	if (fd == 0 && has_xmb_drive())
 	{
+		auto& manager = g_fxo->get<storage_manager>();
+		std::lock_guard lock(manager.xmb_mutex);
+		shared_ptr<lv2_event_queue> q;
 		if (equeue_id)
 		{
-			const auto q = idm::get_unlocked<lv2_obj, lv2_event_queue>(equeue_id);
+			q = idm::get_unlocked<lv2_obj, lv2_event_queue>(equeue_id);
 			if (!q || q->type != SYS_PPU_QUEUE)
 			{
 				return CELL_EINVAL;
 			}
 		}
 
-		sys_storage.notice("XMB: BD listener configured (queue=0x%x, polled media only)", equeue_id);
+		manager.xmb_listener = std::move(q);
+		manager.xmb_listener_id = equeue_id;
+		sys_storage.notice("XMB: BD listener configured (queue=0x%x, manual insert only)", equeue_id);
 		return CELL_OK;
 	}
 

@@ -212,3 +212,49 @@ TEST(XmbBdvd, SwapBetweenPollsReportsLatestDisc)
 	drive.complete(removal);
 	EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 2);
 }
+
+TEST(XmbBdvd, ManualInsertRequiresCompletedFullMediaPoll)
+{
+	xmb_bdvd::media_state drive{.pending = false, .present = false};
+	drive.complete(drive.prepare(xmb_bdvd::get_profile, {}, false));
+	auto short_poll = media_poll;
+	short_poll[8] = 4;
+	drive.complete(drive.prepare(1, short_poll, false));
+	const auto full = drive.prepare(1, media_poll, false);
+	EXPECT_FALSE(drive.polled);
+	drive.complete(full);
+	EXPECT_TRUE(drive.insert_manually(false));
+	EXPECT_FALSE(drive.insert_manually(false));
+	EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 2);
+}
+
+TEST(XmbBdvd, StartupAndEarlyInsertionStayPollOnly)
+{
+	xmb_bdvd::media_state drive;
+	drive.complete(drive.prepare(1, media_poll, false));
+	EXPECT_FALSE(drive.insert_manually(false));
+	drive = {.pending = false, .present = false};
+	EXPECT_FALSE(drive.insert_manually(false));
+	const auto first = drive.prepare(1, media_poll, false);
+	EXPECT_EQ(first.bytes[4], 2);
+	drive.complete(first);
+	EXPECT_FALSE(drive.insert_manually(false));
+	EXPECT_FALSE(drive.pending);
+}
+
+TEST(XmbBdvd, OnlyNewManualInsertsRequestNotification)
+{
+	xmb_bdvd::media_state drive;
+	drive.complete(drive.prepare(1, media_poll, false));
+	drive.set_present(false);
+	EXPECT_FALSE(drive.insert_manually(true));
+	EXPECT_TRUE(drive.present);
+	EXPECT_FALSE(drive.insert_manually(false));
+	for (u32 cycle = 0; cycle < 3; ++cycle)
+	{
+		drive.set_present(false);
+		EXPECT_TRUE(drive.insert_manually(false));
+		EXPECT_FALSE(drive.insert_manually(false));
+		EXPECT_TRUE(drive.pending);
+	}
+}
