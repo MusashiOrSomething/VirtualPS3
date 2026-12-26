@@ -24,6 +24,7 @@
 #include "Emu/RSX/Utils/rsx_serde.hpp"
 #include "Emu/Cell/lv2/sys_process.h"
 #include "Emu/Cell/lv2/xmb_bdvd.h"
+#include "Emu/Cell/lv2/xmb_disc_trace.h"
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "Emu/Cell/lv2/sys_prx.h"
 #include "Emu/Cell/lv2/sys_overlay.h"
@@ -1875,6 +1876,15 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 			// Backup config
 			g_backup_cfg.from_string(g_cfg.to_string());
+		}
+
+		// Apply after the config backup. Do not persist a diagnostic decoder
+		// choice or use it for games, cache building or savestate restores.
+		if (!m_ar && g_cfg.misc.start_xmb_on_boot && from_dev_flash && m_path.ends_with("vsh.self"sv) &&
+			disc.empty() && xmb_bdvd::trace_requested())
+		{
+			g_cfg.core.ppu_decoder.set(ppu_decoder_type::_static);
+			sys_log.notice("XMB: Disc8 interpreter trace requested for this VSH boot");
 		}
 
 		// Get localized title

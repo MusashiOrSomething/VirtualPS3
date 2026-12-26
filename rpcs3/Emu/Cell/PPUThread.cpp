@@ -25,6 +25,7 @@
 #include "SPURecompiler.h"
 #include "timers.hpp"
 #include "lv2/sys_sync.h"
+#include "lv2/xmb_disc_trace.h"
 #include "lv2/sys_prx.h"
 #include "lv2/sys_overlay.h"
 #include "lv2/sys_process.h"
@@ -2808,6 +2809,46 @@ void ppu_thread::exec_task()
 
 		// HVContext pop
 		hv_ctx = old_hv_ctx;
+		return;
+	}
+
+	// In a diagnostic VSH session, single-step only the media worker. Use
+	// the static dispatch cache so HLE calls and debugger entries still run.
+	if (g_cfg.misc.start_xmb_on_boot && Emu.IsVsh() && xmb_bdvd::trace_requested() && *ppu_tname.load() == "x3::_MediaDetect")
+	{
+		const u32 opd = ppu_get_exported_func_addr(0xcb1d791d, "x3");
+		be_t<u32> entry{};
+		const u32 driver = opd && vm::try_access(opd, &entry, sizeof(entry), false) ? static_cast<u32>(entry) : 0;
+		ppu_log.notice("XMB: stepping MediaDetect (storage=0x%x)", driver);
+		u32 remaining = 96;
+		while (!test_stopped())
+		{
+			gv_zeroupper();
+			const auto op = reinterpret_cast<be_t<u32>*>(vm::g_base_addr + u64{cia});
+			const auto fn = reinterpret_cast<ppu_intrp_func*>(vm::g_exec_addr + u64{cia} * 2);
+			const u32 instruction = *op;
+			const u32 ra = (instruction >> 16) & 31;
+			const auto load = xmb_bdvd::trace_load_address(instruction, gpr[ra]);
+			if (driver && cia - driver < 0x180 && remaining)
+			{
+				--remaining;
+				ppu_log.notice("XMB: storage +0x%x op=%u r3_zero=%d r9_zero=%d r0_zero=%d load=%d base_reg=%u base_zero=%d",
+					cia - driver, instruction >> 26, !gpr[3], !gpr[9], !gpr[0], load.has_value(), ra, !gpr[ra]);
+			}
+
+			// Break before a low, unmapped data read. Do not change the
+			// registers, skip the instruction or fabricate a successful read.
+			if (load && *load < 0x10000 && !vm::check_addr(*load, vm::page_readable))
+			{
+				ppu_log.warning("XMB: trace paused before unmapped read (pc=0x%x, lr=0x%x, op=%u, base_reg=%u, base_zero=%d, address=0x%x)",
+					cia, lr, instruction >> 26, ra, !gpr[ra], *load);
+				state += cpu_flag::dbg_global_pause;
+				Emu.CallFromMainThread([]() { Emu.Pause(); });
+				continue;
+			}
+
+			fn->fn(*this, {instruction}, op, &ppu_ret);
+		}
 		return;
 	}
 

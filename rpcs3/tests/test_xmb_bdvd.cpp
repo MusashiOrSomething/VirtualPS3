@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "Emu/Cell/lv2/xmb_bdvd.h"
 #include "Emu/Cell/lv2/xmb_core_probe.h"
+#include "Emu/Cell/lv2/xmb_disc_trace.h"
 #include <map>
 
 namespace
@@ -324,4 +325,39 @@ TEST(XmbBdvd, ChecksLowWordOfBigEndianTocPointer)
 	EXPECT_EQ(fixture.status(), "chain readable, field nonzero");
 	fixture.words[0x400] |= 1; // update form
 	EXPECT_EQ(fixture.status(), "unsupported getter");
+}
+
+TEST(XmbBdvd, TraceRequiresOptInAndCompletedPoll)
+{
+	xmb_bdvd::trace_session session;
+	EXPECT_FALSE(session.can_notify(false));
+	session.polled = true;
+	EXPECT_FALSE(session.can_notify(false));
+	session = {.enabled = true};
+	EXPECT_FALSE(session.can_notify(false));
+	session.polled = true;
+	EXPECT_FALSE(session.can_notify(true));
+	EXPECT_TRUE(session.can_notify(false));
+	session.sent = true;
+	EXPECT_FALSE(session.can_notify(false));
+}
+
+TEST(XmbBdvd, TraceComputesActualLoadAddresses)
+{
+	using xmb_bdvd::trace_load_address;
+	EXPECT_EQ(trace_load_address(0x8123002c, 0).value(), 0x2cu);
+	EXPECT_EQ(trace_load_address(0x80090068, 0).value(), 0x68u);
+	EXPECT_EQ(trace_load_address(0x80090068, 0x20000).value(), 0x20068u);
+	EXPECT_EQ(trace_load_address(0x8062fff0, 0x20000).value(), 0x1fff0u);
+	EXPECT_EQ(trace_load_address(0x80600000, 0x20000).value(), 0u);
+	EXPECT_EQ(trace_load_address(0xe862fffe, 8).value(), 4u);
+	EXPECT_EQ(trace_load_address(0xe8620000, 0x100000030ull).value(), 0x30u);
+}
+
+TEST(XmbBdvd, TraceIgnoresStoresBranchesAndUpdatingLoads)
+{
+	for (const u32 op : {0x90030000u, 0x48000001u, 0x4e800020u, 0x84030000u, 0xe8620001u, 0xe8620003u})
+	{
+		EXPECT_FALSE(xmb_bdvd::trace_load_address(op, 0).has_value());
+	}
 }
