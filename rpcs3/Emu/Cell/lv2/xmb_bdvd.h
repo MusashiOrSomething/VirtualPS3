@@ -17,6 +17,9 @@ namespace xmb_bdvd
 	bool eject();
 
 	constexpr u8 ps3_bd = 0x71;
+	// The drive's GET CONFIGURATION response has a two-byte Current Profile.
+	constexpr u16 ps3_bd_profile = 0xff00 | ps3_bd;
+	constexpr u64 insertion_data = u64{ps3_bd_profile} << 32;
 	constexpr u64 get_profile = 0x11;
 	constexpr u64 atapi = 0x01;
 
@@ -47,7 +50,7 @@ namespace xmb_bdvd
 		switch (cdb[0])
 		{
 		case 0x46: // GET CONFIGURATION: header with the current PS3 BD-ROM profile
-			return {{0, 0, 0, 4, 0, 0, 0xff, ps3_bd}, size};
+			return {{0, 0, 0, 4, 0, 0, ps3_bd_profile >> 8, ps3_bd}, size};
 		case 0x4a: // GET EVENT STATUS NOTIFICATION: polled media class
 			if ((cdb[1] & 1) && (cdb[4] & 0x10))
 			{
@@ -74,6 +77,7 @@ namespace xmb_bdvd
 	{
 		bool pending = true;
 		bool present = true;
+		bool full_profile = false;
 
 		constexpr void set_present(bool loaded)
 		{
@@ -87,6 +91,12 @@ namespace xmb_bdvd
 		constexpr reply prepare(u64 cmd, std::span<const u8> cdb, bool passive) const
 		{
 			auto result = identify(cmd, cdb);
+			if (cmd == get_profile && present && full_profile && !passive)
+			{
+				// Test whether VSH expects the same 16-bit profile here as
+				// in GET CONFIGURATION. Leave normal boots on the old reply.
+				result.bytes[2] = ps3_bd_profile >> 8;
+			}
 			if (!present)
 			{
 				if (cmd == get_profile)

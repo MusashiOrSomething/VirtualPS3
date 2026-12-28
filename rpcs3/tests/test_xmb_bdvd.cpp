@@ -361,3 +361,80 @@ TEST(XmbBdvd, TraceIgnoresStoresBranchesAndUpdatingLoads)
 		EXPECT_FALSE(xmb_bdvd::trace_load_address(op, 0).has_value());
 	}
 }
+
+TEST(XmbBdvd, TraceProfilesAgreeAcrossDriveAndEvent)
+{
+	xmb_bdvd::media_state drive{.full_profile = true};
+	const auto profile = drive.prepare(xmb_bdvd::get_profile, {}, false);
+	EXPECT_EQ(profile.size, 4u);
+	EXPECT_EQ(profile.bytes, (decltype(profile.bytes){0, 0, 0xff, 0x71}));
+	const std::array<u8, 10> config{0x46, 0, 0, 0, 0, 0, 0, 0, 8};
+	const auto response = drive.prepare(1, config, false);
+	EXPECT_EQ(profile.bytes[2], response.bytes[6]);
+	EXPECT_EQ(profile.bytes[3], response.bytes[7]);
+	EXPECT_EQ(xmb_bdvd::insertion_data, 0x0000ff7100000000ull);
+	EXPECT_TRUE(drive.pending);
+}
+
+TEST(XmbBdvd, FullProfileRequiresPresentActiveMedia)
+{
+	xmb_bdvd::media_state drive{.full_profile = true};
+	const auto passive = drive.prepare(xmb_bdvd::get_profile, {}, true);
+	EXPECT_EQ(passive.bytes, (decltype(passive.bytes){0, 0, 0, 0x71}));
+	drive.set_present(false);
+	const auto empty = drive.prepare(xmb_bdvd::get_profile, {}, false);
+	EXPECT_EQ(empty.bytes, (decltype(empty.bytes){}));
+	drive.set_present(true);
+	EXPECT_EQ(drive.prepare(xmb_bdvd::get_profile, {}, false).bytes[2], 0xff);
+	EXPECT_EQ(drive.prepare(1, media_poll, false).bytes[4], 2);
+}
+
+TEST(XmbBdvd, UnknownTraceModesFailClosed)
+{
+	using namespace xmb_bdvd;
+	EXPECT_EQ(parse_trace_mode(""), trace_mode::off);
+	EXPECT_EQ(parse_trace_mode("0"), trace_mode::off);
+	EXPECT_EQ(parse_trace_mode("1 "), trace_mode::off);
+	EXPECT_EQ(parse_trace_mode("event"), trace_mode::event_only);
+	EXPECT_EQ(parse_trace_mode("1"), trace_mode::full);
+}
+
+TEST(XmbBdvd, CallerRecordsLoadAndMoveBeforeDriver)
+{
+	xmb_bdvd::caller_history history;
+	std::array<u64, 32> regs{};
+	regs[3] = 9;
+	history.record(0x40, 0x60000000, {}, 9, regs); // nop
+	history.record(0x44, 0x813e0004, 0x20004, 9, regs); // lwz r9,4(r30)
+	regs[3] = 0;
+	history.record(0x48, 0x7d234b78, {}, 9, regs); // mr r3,r9
+	EXPECT_EQ(history.count, 2u);
+	EXPECT_EQ(history.steps[0].source, 30u);
+	EXPECT_EQ(history.steps[0].target, 9u);
+	EXPECT_EQ(history.steps[0].address.value(), 0x20004u);
+	EXPECT_TRUE(history.steps[0].zero);
+	EXPECT_EQ(history.steps[1].source, 9u);
+	EXPECT_EQ(history.steps[1].target, 3u);
+	EXPECT_FALSE(history.steps[1].address.has_value());
+	EXPECT_TRUE(history.steps[1].zero);
+}
+
+TEST(XmbBdvd, CallerKeepsOnlyRecentStepsInOrder)
+{
+	xmb_bdvd::caller_history history;
+	std::array<u64, 32> regs{};
+	for (u32 i = 0; i < 70; ++i)
+	{
+		regs[3] = i + 1;
+		history.record(i * 4, 0x38630001, {}, i, regs); // addi r3,r3,1
+	}
+	u32 expected = 38 * 4;
+	history.visit([&](const xmb_bdvd::caller_history::step& entry)
+	{
+		EXPECT_EQ(entry.pc, expected);
+		EXPECT_EQ(entry.source, 32u);
+		EXPECT_FALSE(entry.zero);
+		expected += 4;
+	});
+	EXPECT_EQ(expected, 70u * 4);
+}

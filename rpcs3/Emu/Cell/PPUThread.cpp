@@ -2820,7 +2820,9 @@ void ppu_thread::exec_task()
 		be_t<u32> entry{};
 		const u32 driver = opd && vm::try_access(opd, &entry, sizeof(entry), false) ? static_cast<u32>(entry) : 0;
 		ppu_log.notice("XMB: stepping MediaDetect (storage=0x%x)", driver);
-		u32 remaining = 96;
+		xmb_bdvd::caller_history caller;
+		bool reported_null = false;
+		u32 remaining = 4;
 		while (!test_stopped())
 		{
 			gv_zeroupper();
@@ -2829,11 +2831,20 @@ void ppu_thread::exec_task()
 			const u32 instruction = *op;
 			const u32 ra = (instruction >> 16) & 31;
 			const auto load = xmb_bdvd::trace_load_address(instruction, gpr[ra]);
-			if (driver && cia - driver < 0x180 && remaining)
+			if (driver && cia == driver && remaining)
 			{
 				--remaining;
-				ppu_log.notice("XMB: storage +0x%x op=%u r3_zero=%d r9_zero=%d r0_zero=%d load=%d base_reg=%u base_zero=%d",
-					cia - driver, instruction >> 26, !gpr[3], !gpr[9], !gpr[0], load.has_value(), ra, !gpr[ra]);
+				const bool null_arg = static_cast<u32>(gpr[3]) == 0;
+				ppu_log.notice("XMB: storage entry lr=0x%x null_arg=%d", lr, null_arg);
+				if (null_arg && !reported_null)
+				{
+					reported_null = true;
+					caller.visit([](const xmb_bdvd::caller_history::step& item)
+					{
+						ppu_log.notice("XMB: caller pc=0x%x op=%u dest=%u src=%u load=%d addr=0x%x zero=%d",
+							item.pc, item.opcode, item.target, item.source, item.address.has_value(), item.address.value_or(0), item.zero);
+					});
+				}
 			}
 
 			// Break before a low, unmapped data read. Do not change the
@@ -2847,7 +2858,13 @@ void ppu_thread::exec_task()
 				continue;
 			}
 
+			const u32 pc = cia;
+			const u32 old_arg = static_cast<u32>(gpr[3]);
 			fn->fn(*this, {instruction}, op, &ppu_ret);
+			if (driver && remaining && !reported_null)
+			{
+				caller.record(pc, instruction, load, old_arg, gpr);
+			}
 		}
 		return;
 	}

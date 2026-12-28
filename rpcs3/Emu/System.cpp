@@ -1884,7 +1884,8 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			disc.empty() && xmb_bdvd::trace_requested())
 		{
 			g_cfg.core.ppu_decoder.set(ppu_decoder_type::_static);
-			sys_log.notice("XMB: Disc8 interpreter trace requested for this VSH boot");
+			sys_log.notice("XMB: Disc9 interpreter trace requested for this VSH boot (full profile=%d)",
+				xmb_bdvd::requested_mode() == xmb_bdvd::trace_mode::full);
 		}
 
 		// Get localized title

@@ -60,14 +60,16 @@ namespace
 			return;
 		}
 
-		if (const auto error = q->send(0, 3, u64{xmb_bdvd::ps3_bd} << 32, BDVD_DRIVE))
+		// Use the medium listener registered by VSH. Its separate BDVD IPC
+		// queue handles internal messages and is not a second target.
+		if (const auto error = q->send(0, 3, xmb_bdvd::insertion_data, BDVD_DRIVE))
 		{
 			sys_storage.warning("XMB: trace listener busy or closed (error=0x%x)", +error);
 			return;
 		}
 
 		manager.trace.sent = true;
-		sys_storage.notice("XMB: sent one manual BD event to interpreter listener (queue=0x%x)", id);
+		sys_storage.notice("XMB: sent one manual BD event (queue=0x%x, profile=0x%x)", id, xmb_bdvd::ps3_bd_profile);
 	}
 
 	void trace_xmb_core(const char* stage)
@@ -145,7 +147,11 @@ namespace
 			return CELL_EFAULT;
 		}
 
-		if (reply.media_poll && passive)
+		if (cmd == xmb_bdvd::get_profile)
+		{
+			sys_storage.notice("XMB: GET PROFILE returned 0x%x", (u32{reply.bytes[2]} << 8) | reply.bytes[3]);
+		}
+		else if (reply.media_poll && passive)
 		{
 			sys_storage.notice("XMB: passive mode, suppressing BD media change");
 		}
@@ -181,11 +187,12 @@ void xmb_bdvd::start_session()
 {
 	auto& manager = g_fxo->get<storage_manager>();
 	std::lock_guard lock(manager.xmb_mutex);
-	manager.trace = {.enabled = trace_requested() && g_cfg.core.ppu_decoder == ppu_decoder_type::_static};
+	const auto mode = g_cfg.core.ppu_decoder == ppu_decoder_type::_static ? requested_mode() : trace_mode::off;
+	manager.trace = {.enabled = mode != trace_mode::off};
 	manager.listener_id = 0;
 	manager.listener.reset();
 	const bool loaded = !vfs::get("/dev_bdvd").empty();
-	manager.xmb_media = {.pending = loaded, .present = loaded};
+	manager.xmb_media = {.pending = loaded, .present = loaded, .full_profile = mode == trace_mode::full};
 	update_xmb_disc_menu(loaded);
 	sys_storage.notice("XMB: manual BD controls enabled (disc present=%d)", loaded);
 }
