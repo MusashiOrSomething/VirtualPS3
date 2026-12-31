@@ -35,9 +35,36 @@ namespace
 		std::mutex xmb_mutex;
 		xmb_bdvd::media_state xmb_media;
 		xmb_bdvd::trace_session trace;
+		xmb_bdvd::drive_probe probe;
+		shared_ptr<lv2_storage> trace_drive;
+		shared_ptr<lv2_event_queue> trace_queue;
+		u32 context_word = 0;
+		bool learning = false;
 		u32 listener_id = 0;
 		shared_ptr<lv2_event_queue> listener;
 	};
+
+	// Called under xmb_mutex. Only record validity, never a guest RAM dump.
+	std::optional<u32> drive_word(u32 address)
+	{
+		be_t<u32> value{};
+		if (address < 0x10000 || (address & 3) || !vm::try_access(address, &value, sizeof(value), false))
+		{
+			return {};
+		}
+		return static_cast<u32>(value);
+	}
+
+	void trace_service_slot(const storage_manager& manager, const char* stage)
+	{
+		if (manager.trace.enabled)
+		{
+			const auto& probe = manager.probe;
+			const auto word = drive_word(probe.slot());
+			sys_storage.notice("XMB: BD service (%s) slot=0x%x shared=%d readable=%d populated=%d",
+				stage, probe.slot(), probe.service && probe.service == probe.bd_service, word.has_value(), word.value_or(0) != 0);
+		}
+	}
 
 	// Only a validated manual insert can signal the interpreter session.
 	// Never signal at startup, on a poll, during eject or on LLVM.
@@ -69,6 +96,7 @@ namespace
 		}
 
 		manager.trace.sent = true;
+		manager.probe.armed = xmb_bdvd::requested_mode() == xmb_bdvd::trace_mode::bind && manager.probe.polled;
 		sys_storage.notice("XMB: sent one manual BD event (queue=0x%x, profile=0x%x)", id, xmb_bdvd::ps3_bd_profile);
 	}
 
@@ -107,6 +135,46 @@ namespace
 		}
 
 		return {};
+	}
+
+	// Learn only from a successful async request, after completion delivery.
+	// Merely opening the drive or seeing a pointer on a different job is insufficient.
+	void observe_reply(storage_manager& manager, u32 fd, u64 cmd, const xmb_bdvd::reply& reply,
+		const shared_ptr<lv2_storage>& drive, const shared_ptr<lv2_event_queue>& queue)
+	{
+		auto& probe = manager.probe;
+		if (!manager.trace.enabled || probe.fd != fd || manager.trace_drive.get() != drive.get())
+		{
+			return;
+		}
+		if (cmd == xmb_bdvd::get_profile && manager.learning)
+		{
+			manager.learning = false;
+			trace_service_slot(manager, "profile");
+			auto* sample = xmb_bdvd::active_sample;
+			if (sample)
+			{
+				sample->finished = true;
+			}
+			const auto word = drive_word(sample ? sample->context : 0);
+			if (sample && sample->remaining && sample->saw_fd && sample->fd_slot == probe.fd_slot &&
+				word && drive_word(probe.fd_slot) == fd && reply.bytes[2] == 0xff && reply.bytes[3] == xmb_bdvd::ps3_bd)
+			{
+				probe.driver = sample->driver;
+				probe.context = sample->context;
+				manager.context_word = *word;
+				manager.trace_queue = queue;
+			}
+			sys_storage.notice("XMB: BD profile job=%d context=0x%x recent=%d fd_load=0x%x verified=%d",
+				sample != nullptr, sample ? sample->context : 0, sample && sample->remaining, sample ? sample->fd_load_pc : 0, probe.context != 0);
+		}
+		if (reply.media_poll && reply.size == 8 && !manager.trace.polled)
+		{
+			manager.learning = false;
+			probe.polled = probe.context && manager.trace_queue.get() == queue.get() && reply.bytes[5] == 2;
+			trace_service_slot(manager, "first poll");
+			sys_storage.notice("XMB: BD poll on verified drive=%d", probe.polled);
+		}
 	}
 
 	// An empty result leaves unknown commands to the upstream stub.
@@ -177,6 +245,43 @@ namespace
 	}
 }
 
+void xmb_bdvd::observe_service(bool bd, u32 base)
+{
+	auto& manager = g_fxo->get<storage_manager>();
+	std::lock_guard lock(manager.xmb_mutex);
+	(bd ? manager.probe.bd_service : manager.probe.service) = base;
+	trace_service_slot(manager, bd ? "BD polling entry" : "polling entry");
+}
+
+u32 xmb_bdvd::profile_slot()
+{
+	auto& manager = g_fxo->get<storage_manager>();
+	std::lock_guard lock(manager.xmb_mutex);
+	return manager.learning ? manager.probe.fd_slot : 0;
+}
+
+u32 xmb_bdvd::bind_disc_info(u32 driver, u32 source)
+{
+	auto& manager = g_fxo->get<storage_manager>();
+	std::lock_guard lock(manager.xmb_mutex);
+	auto& probe = manager.probe;
+	trace_service_slot(manager, "read disc info");
+	const auto drive = get_xmb_drive(probe.fd);
+	const auto queue = drive ? idm::get_unlocked<lv2_obj, lv2_event_queue>(drive->xmb_queue_id.load()) : shared_ptr<lv2_event_queue>{};
+	const bool live = drive && drive.get() == manager.trace_drive.get() && queue && queue.get() == manager.trace_queue.get() &&
+		queue->type == SYS_PPU_QUEUE && drive_word(probe.fd_slot) == probe.fd && drive_word(probe.context) == manager.context_word;
+	const bool match = probe.matches(driver, source);
+	probe.armed = false;
+	if (!match || !live || !manager.trace.sent || !manager.xmb_media.present || drive_word(source) != 0u ||
+		requested_mode() != trace_mode::bind || !Emu.IsRunning() || g_cfg.core.ppu_decoder != ppu_decoder_type::_static)
+	{
+		sys_storage.notice("XMB: BD argument unchanged (match=%d, live=%d, source=0x%x)", match, live, source);
+		return 0;
+	}
+	sys_storage.notice("XMB: passing verified drive context to one READ DISC INFORMATION request");
+	return probe.context;
+}
+
 static void update_xmb_disc_menu(bool loaded)
 {
 	g_emu_callbacks.enable_disc_eject(loaded);
@@ -189,10 +294,14 @@ void xmb_bdvd::start_session()
 	std::lock_guard lock(manager.xmb_mutex);
 	const auto mode = g_cfg.core.ppu_decoder == ppu_decoder_type::_static ? requested_mode() : trace_mode::off;
 	manager.trace = {.enabled = mode != trace_mode::off};
+	manager.probe = {};
+	manager.trace_drive.reset();
+	manager.trace_queue.reset();
+	manager.learning = false;
 	manager.listener_id = 0;
 	manager.listener.reset();
 	const bool loaded = !vfs::get("/dev_bdvd").empty();
-	manager.xmb_media = {.pending = loaded, .present = loaded, .full_profile = mode == trace_mode::full};
+	manager.xmb_media = {.pending = loaded, .present = loaded, .full_profile = full_profile(mode)};
 	update_xmb_disc_menu(loaded);
 	sys_storage.notice("XMB: manual BD controls enabled (disc present=%d)", loaded);
 }
@@ -209,6 +318,7 @@ bool xmb_bdvd::insert(std::string_view root, std::string_view game)
 	manager.xmb_media.set_present(true);
 	update_xmb_disc_menu(true);
 	trace_xmb_core("insert");
+	trace_service_slot(manager, "insert");
 	trace_manual_insert(manager);
 	return true;
 }
@@ -229,6 +339,8 @@ bool xmb_bdvd::eject()
 	}
 
 	manager.xmb_media.set_present(false);
+	manager.probe.armed = false;
+	trace_service_slot(manager, "eject");
 	trace_xmb_core("eject");
 	update_xmb_disc_menu(false);
 	sys_storage.notice("XMB: ejected PS3 disc, waiting for drive poll");
@@ -255,6 +367,17 @@ error_code sys_storage_open(u64 device, u64 mode, vm::ptr<u32> fd, u64 flags)
 	if (const u32 id = idm::make<lv2_storage>(device, std::move(file), mode, flags))
 	{
 		*fd = id;
+		if (device == BDVD_DRIVE && has_xmb_drive() && xmb_bdvd::trace_requested())
+		{
+			auto& manager = g_fxo->get<storage_manager>();
+			std::lock_guard lock(manager.xmb_mutex);
+			auto& probe = manager.probe;
+			probe = {.service = probe.service, .bd_service = probe.bd_service, .fd_slot = fd.addr(), .fd = id};
+			manager.trace_drive = get_xmb_drive(id);
+			manager.trace_queue.reset();
+			manager.learning = manager.trace.enabled && !manager.trace.polled && xmb_bdvd::requested_mode() == xmb_bdvd::trace_mode::bind;
+			trace_service_slot(manager, "open");
+		}
 		return CELL_OK;
 	}
 
@@ -266,6 +389,18 @@ error_code sys_storage_close(u32 fd)
 	sys_storage.todo("sys_storage_close(fd=0x%x)", fd);
 
 	idm::remove<lv2_storage>(fd);
+	if (has_xmb_drive() && xmb_bdvd::trace_requested())
+	{
+		auto& manager = g_fxo->get<storage_manager>();
+		std::lock_guard lock(manager.xmb_mutex);
+		if (manager.probe.fd == fd)
+		{
+			manager.probe.armed = false;
+			manager.learning = false;
+			manager.trace_drive.reset();
+			manager.trace_queue.reset();
+		}
+	}
 
 	return CELL_OK;
 }
@@ -397,6 +532,10 @@ error_code sys_storage_async_send_device_command(u32 dev_handle, u64 cmd, vm::pt
 		if (const auto result = q->send(0, unk, status ? 0 : unk, status ? 0 : unk))
 		{
 			return result;
+		}
+		if (status && manager.trace.enabled)
+		{
+			observe_reply(manager, dev_handle, cmd, reply, drive, q);
 		}
 		complete_xmb_reply(manager, reply);
 		return CELL_OK;

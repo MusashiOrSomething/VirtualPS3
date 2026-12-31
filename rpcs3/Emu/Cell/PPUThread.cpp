@@ -2812,13 +2812,54 @@ void ppu_thread::exec_task()
 		return;
 	}
 
-	// In a diagnostic VSH session, single-step only the media worker. Use
-	// the static dispatch cache so HLE calls and debugger entries still run.
-	if (g_cfg.misc.start_xmb_on_boot && Emu.IsVsh() && xmb_bdvd::trace_requested() && *ppu_tname.load() == "x3::_MediaDetect")
+	// In a diagnostic VSH session use the existing static dispatch cache
+	// so HLE calls and debugger entries still run.
+	const bool trace_disc = g_cfg.misc.start_xmb_on_boot && Emu.IsVsh() && xmb_bdvd::trace_requested();
+	const auto storage_entry = []() -> u32
 	{
 		const u32 opd = ppu_get_exported_func_addr(0xcb1d791d, "x3");
 		be_t<u32> entry{};
-		const u32 driver = opd && vm::try_access(opd, &entry, sizeof(entry), false) ? static_cast<u32>(entry) : 0;
+		return opd && vm::try_access(opd, &entry, sizeof(entry), false) ? static_cast<u32>(entry) : 0;
+	};
+	if (trace_disc && cia == entry_func.addr)
+	{
+		const auto name = ppu_tname.load();
+		if (*name == "x3::_PollingService" || *name == "x3::_PollingServcieBDVD")
+		{
+			xmb_bdvd::observe_service(*name == "x3::_PollingServcieBDVD", static_cast<u32>(gpr[3]));
+		}
+		else if (*name == "ScePafJob")
+		{
+			// Stop tracing jobs after the native GET PROFILE or first poll.
+			if (const u32 slot = xmb_bdvd::profile_slot())
+			{
+				xmb_bdvd::profile_sample sample{storage_entry(), 0, slot};
+				const xmb_bdvd::sample_scope scope(sample);
+				for (u32 n = 0; sample.driver && !sample.finished && n < 0x4000000; ++n)
+				{
+					if (test_stopped())
+					{
+						return;
+					}
+					if ((n & 0xffff) == 0xffff && xmb_bdvd::profile_slot() != slot)
+					{
+						break;
+					}
+					gv_zeroupper();
+					const auto op = reinterpret_cast<be_t<u32>*>(vm::g_base_addr + u64{cia});
+					const auto fn = reinterpret_cast<ppu_intrp_func*>(vm::g_exec_addr + u64{cia} * 2);
+					const u32 instruction = *op;
+					const u32 arg = static_cast<u32>(gpr[3]);
+					// A temporary on this job's stack cannot outlive the job.
+					sample.observe(cia, instruction, gpr[(instruction >> 16) & 31], arg - stack_addr < stack_size ? 0 : arg);
+					fn->fn(*this, {instruction}, op, &ppu_ret);
+				}
+			}
+		}
+	}
+	if (trace_disc && *ppu_tname.load() == "x3::_MediaDetect")
+	{
+		const u32 driver = storage_entry();
 		ppu_log.notice("XMB: stepping MediaDetect (storage=0x%x)", driver);
 		xmb_bdvd::caller_history caller;
 		bool reported_null = false;
@@ -2844,11 +2885,29 @@ void ppu_thread::exec_task()
 						ppu_log.notice("XMB: caller pc=0x%x op=%u dest=%u src=%u load=%d addr=0x%x zero=%d",
 							item.pc, item.opcode, item.target, item.source, item.address.has_value(), item.address.value_or(0), item.zero);
 					});
+
+					const u32 source = caller.disc_info_source(driver, lr);
+					std::array<u8, 10> cdb{};
+					if (source && !gpr[3] && gpr[4] == 1 && gpr[6] == 0x38 && gpr[8] == 0x23 &&
+						vm::check_addr(gpr[5], vm::page_readable, 0x38) && vm::check_addr(gpr[7], vm::page_writable, 0x23) &&
+						vm::check_addr(gpr[9], vm::page_writable, 4) &&
+						vm::try_access(static_cast<u32>(gpr[5]), cdb.data(), sizeof(cdb), false) && cdb[0] == 0x51 && !(cdb[1] & 7))
+					{
+						// Only in explicit bind mode. Pass the live drive to this
+						// one call. Never change the guest slot or its code.
+						if (const u32 context = xmb_bdvd::bind_disc_info(driver, source))
+						{
+							gpr[3] = context;
+						}
+					}
+					else
+					{
+						ppu_log.notice("XMB: unrecognized disc-info call (source=0x%x, cmd=0x%llx, in=0x%llx, out=0x%llx)", source, gpr[4], gpr[6], gpr[8]);
+					}
 				}
 			}
 
-			// Break before a low, unmapped data read. Do not change the
-			// registers, skip the instruction or fabricate a successful read.
+			// Still pause before any low unmapped read. Never skip the load.
 			if (load && *load < 0x10000 && !vm::check_addr(*load, vm::page_readable))
 			{
 				ppu_log.warning("XMB: trace paused before unmapped read (pc=0x%x, lr=0x%x, op=%u, base_reg=%u, base_zero=%d, address=0x%x)",

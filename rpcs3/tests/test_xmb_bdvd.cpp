@@ -438,3 +438,99 @@ TEST(XmbBdvd, CallerKeepsOnlyRecentStepsInOrder)
 	});
 	EXPECT_EQ(expected, 70u * 4);
 }
+
+TEST(XmbBdvd, DriveBindingRequiresAnExplicitMode)
+{
+	using namespace xmb_bdvd;
+	EXPECT_EQ(parse_trace_mode("bind"), trace_mode::bind);
+	EXPECT_EQ(parse_trace_mode("bind "), trace_mode::off);
+	EXPECT_TRUE(full_profile(trace_mode::bind));
+	EXPECT_TRUE(full_profile(trace_mode::full));
+	EXPECT_FALSE(full_profile(trace_mode::event_only));
+	EXPECT_FALSE(full_profile(trace_mode::off));
+}
+
+TEST(XmbBdvd, DriveProbeRequiresBothServicesAndAPolledDrive)
+{
+	using namespace xmb_bdvd;
+	drive_probe probe{.service = 0x20000, .fd_slot = 0x30000, .fd = 42, .driver = 0x40000, .context = 0x30000};
+	EXPECT_EQ(probe.slot(), 0x20040u);
+	EXPECT_FALSE(probe.matches(0x40000, 0x20040));
+	probe.armed = probe.polled = true;
+	EXPECT_FALSE(probe.matches(0x40000, 0x20040));
+	probe.bd_service = 0x21000;
+	EXPECT_FALSE(probe.matches(0x40000, 0x20040));
+	probe.bd_service = probe.service;
+	EXPECT_TRUE(probe.matches(0x40000, 0x20040));
+	EXPECT_FALSE(probe.matches(0x40004, 0x20040));
+	EXPECT_FALSE(probe.matches(0x40000, 0x20044));
+	probe.polled = false;
+	EXPECT_FALSE(probe.matches(0x40000, 0x20040));
+	probe.polled = true;
+	probe.armed = false;
+	EXPECT_FALSE(probe.matches(0x40000, 0x20040));
+	for (const u32 invalid : {0u, 0x8000u, 0x10001u, 0xffffffc0u})
+	{
+		probe.service = probe.bd_service = invalid;
+		EXPECT_EQ(probe.slot(), 0u);
+	}
+}
+
+TEST(XmbBdvd, DriverObservationRequiresTheSameLoadAndDescriptor)
+{
+	using namespace xmb_bdvd;
+	constexpr u32 entry = 0x40000, pc = entry - 0x284, slot = 0x31000;
+	profile_sample sample{entry, 0, slot};
+	sample.observe(pc + 4, 0x80030000, slot, slot);
+	sample.observe(pc, 0x80030004, slot, slot);
+	sample.observe(pc, 0x80040000, slot, slot);
+	EXPECT_EQ(sample.context, 0u);
+	EXPECT_FALSE(sample.saw_fd);
+	sample.observe(pc, 0x81230000, slot, slot);
+	EXPECT_TRUE(sample.saw_fd);
+	EXPECT_EQ(sample.context, slot);
+	sample.observe(pc, 0x81230000, slot + 4, slot + 4);
+	EXPECT_FALSE(sample.saw_fd);
+	sample.observe(pc + 4, 0x80a9fffc, slot + 4, slot + 4);
+	EXPECT_TRUE(sample.saw_fd);
+	EXPECT_EQ(sample.fd_load_pc, pc + 4);
+	for (u32 i = 0; i < 4096; ++i)
+	{
+		sample.observe(pc + 8, 0x60000000, 0, 0);
+	}
+	EXPECT_EQ(sample.remaining, 0u);
+}
+
+TEST(XmbBdvd, DriveSampleEndsWithTheNativeJob)
+{
+	using namespace xmb_bdvd;
+	profile_sample first, second;
+	EXPECT_FALSE(active_sample);
+	{
+		const sample_scope outer(first);
+		EXPECT_EQ(active_sample, &first);
+		{
+			const sample_scope inner(second);
+			EXPECT_EQ(active_sample, &second);
+		}
+		EXPECT_EQ(active_sample, &first);
+	}
+	EXPECT_FALSE(active_sample);
+}
+
+TEST(XmbBdvd, DiscInfoRequiresTheObservedNullCaller)
+{
+	xmb_bdvd::caller_history history;
+	std::array<u64, 32> regs{};
+	constexpr u32 entry = 0x40000, link = entry + 0x3c30;
+	history.record(link - 0x5c, 0x807b0000, 0x20040, 1, regs); // lwz r3,0(r27)
+	history.record(link - 0x30, 0x7fa5eb78, {}, 0, regs); // mr r5,r29
+	EXPECT_EQ(history.disc_info_source(entry, link), 0x20040u);
+	EXPECT_EQ(history.disc_info_source(entry, link + 4), 0u);
+	EXPECT_EQ(history.disc_info_source(entry + 4, link + 4), 0u);
+	history.record(link - 4, 0x7d234b78, {}, 0, regs); // mr r3,r9
+	EXPECT_EQ(history.disc_info_source(entry, link), 0u);
+	regs[3] = 123;
+	history.record(link - 0x5c, 0x807b0000, 0x20040, 0, regs);
+	EXPECT_EQ(history.disc_info_source(entry, link), 0u);
+}
