@@ -345,20 +345,20 @@ TEST(XmbBdvd, TraceRequiresOptInAndCompletedPoll)
 TEST(XmbBdvd, TraceComputesActualLoadAddresses)
 {
 	using xmb_bdvd::trace_load_address;
-	EXPECT_EQ(trace_load_address(0x8123002c, 0).value(), 0x2cu);
-	EXPECT_EQ(trace_load_address(0x80090068, 0).value(), 0x68u);
-	EXPECT_EQ(trace_load_address(0x80090068, 0x20000).value(), 0x20068u);
-	EXPECT_EQ(trace_load_address(0x8062fff0, 0x20000).value(), 0x1fff0u);
-	EXPECT_EQ(trace_load_address(0x80600000, 0x20000).value(), 0u);
-	EXPECT_EQ(trace_load_address(0xe862fffe, 8).value(), 4u);
-	EXPECT_EQ(trace_load_address(0xe8620000, 0x100000030ull).value(), 0x30u);
+	EXPECT_EQ(trace_load_address(0x8123002c, 0, 0).value(), 0x2cu);
+	EXPECT_EQ(trace_load_address(0x80090068, 0, 0).value(), 0x68u);
+	EXPECT_EQ(trace_load_address(0x80090068, 0x20000, 0).value(), 0x20068u);
+	EXPECT_EQ(trace_load_address(0x8062fff0, 0x20000, 0).value(), 0x1fff0u);
+	EXPECT_EQ(trace_load_address(0x80600000, 0x20000, 0).value(), 0u);
+	EXPECT_EQ(trace_load_address(0xe862fffe, 8, 0).value(), 4u);
+	EXPECT_EQ(trace_load_address(0xe8620000, 0x100000030ull, 0).value(), 0x30u);
 }
 
 TEST(XmbBdvd, TraceIgnoresStoresBranchesAndUpdatingLoads)
 {
 	for (const u32 op : {0x90030000u, 0x48000001u, 0x4e800020u, 0x84030000u, 0xe8620001u, 0xe8620003u})
 	{
-		EXPECT_FALSE(xmb_bdvd::trace_load_address(op, 0).has_value());
+		EXPECT_FALSE(xmb_bdvd::trace_load_address(op, 0, 0).has_value());
 	}
 }
 
@@ -533,4 +533,81 @@ TEST(XmbBdvd, DiscInfoRequiresTheObservedNullCaller)
 	regs[3] = 123;
 	history.record(link - 0x5c, 0x807b0000, 0x20040, 0, regs);
 	EXPECT_EQ(history.disc_info_source(entry, link), 0u);
+}
+
+TEST(XmbBdvd, ServiceModeIsIndependentOfOneCallBinding)
+{
+	using namespace xmb_bdvd;
+	EXPECT_EQ(parse_trace_mode("service"), trace_mode::service);
+	EXPECT_EQ(parse_trace_mode("service "), trace_mode::off);
+	EXPECT_EQ(parse_trace_mode("bind"), trace_mode::bind);
+	EXPECT_TRUE(full_profile(trace_mode::service));
+	EXPECT_TRUE(binds_drive(trace_mode::service));
+	EXPECT_TRUE(binds_drive(trace_mode::bind));
+	EXPECT_FALSE(binds_drive(trace_mode::full));
+	EXPECT_FALSE(binds_drive(trace_mode::event_only));
+	EXPECT_FALSE(binds_drive(trace_mode::off));
+}
+
+TEST(XmbBdvd, ServiceReadsRequireTheOriginalWorkerAndFullReply)
+{
+	using namespace xmb_bdvd;
+	const drive_probe probe{.service = 0x20000, .bd_service = 0x20000, .fd_slot = 0x30000, .fd = 42,
+		.driver = 0x40000, .context = 0x30000, .polled = true};
+	service_read session{.worker = 123};
+	const std::array<u8, 10> cdb{0x51, 0, 0, 0, 0, 0, 0, 0, 35};
+	const auto info = identify(atapi, cdb);
+	EXPECT_TRUE(info.disc_info);
+	EXPECT_FALSE(identify(atapi, media_poll).disc_info);
+	EXPECT_FALSE(session.allows(123, probe, probe.driver, probe.slot()));
+	EXPECT_FALSE(session.complete(124, info.disc_info, info.size));
+	EXPECT_TRUE(session.complete(123, info.disc_info, info.size));
+	EXPECT_FALSE(session.complete(123, info.disc_info, info.size));
+	EXPECT_TRUE(session.allows(123, probe, probe.driver, probe.slot()));
+	EXPECT_FALSE(session.allows(124, probe, probe.driver, probe.slot()));
+	EXPECT_FALSE(session.allows(123, probe, probe.driver + 4, probe.slot()));
+	EXPECT_FALSE(session.allows(123, probe, probe.driver, probe.slot() + 4));
+	auto stale = probe;
+	stale.fd_slot += 4;
+	EXPECT_FALSE(session.allows(123, stale, probe.driver, probe.slot()));
+	stale = probe;
+	stale.bd_service = 0;
+	EXPECT_FALSE(session.allows(123, stale, probe.driver, probe.slot()));
+	session = {};
+	EXPECT_FALSE(session.allows(123, probe, probe.driver, probe.slot()));
+}
+
+TEST(XmbBdvd, IncompleteOrUnrelatedDiscRepliesCannotAuthorizeReads)
+{
+	using namespace xmb_bdvd;
+	service_read session{.worker = 123};
+	EXPECT_FALSE(session.complete(123, true, 33));
+	EXPECT_FALSE(session.complete(123, true, 34));
+	session = {.worker = 123};
+	EXPECT_FALSE(session.complete(123, false, 34));
+	EXPECT_FALSE(session.complete(123, true, 34));
+	session = {};
+	EXPECT_FALSE(session.complete(0, true, 34));
+}
+
+TEST(XmbBdvd, ServiceUsesOnlyExactEmptyWordLoads)
+{
+	using namespace xmb_bdvd;
+	constexpr u32 slot = 0x20040;
+	for (const u32 op : {0x807b0000u, 0xe87b0002u, 0x7c7b502eu, 0x7c7b52aau}) // lwz, lwa, lwzx, lwax
+	{
+		const auto load = trace_load_address(op, slot - (indexed_word(op) ? 64 : 0), 64);
+		EXPECT_TRUE(service_load(op, slot, load, 0));
+		EXPECT_FALSE(service_load(op, slot + 4, load, 0));
+		EXPECT_FALSE(service_load(op, slot, load, 1));
+		EXPECT_FALSE(service_load(op, slot, load, 0x100000000ull));
+		EXPECT_FALSE(service_load(op, 0, load, 0));
+		EXPECT_FALSE(service_load(op, slot, {}, 0));
+	}
+	for (const u32 op : {0x887b0000u, 0xa07b0000u, 0xe87b0000u, 0x847b0000u, 0x907b0000u, 0x7c7b506eu})
+	{
+		EXPECT_FALSE(service_load(op, slot, slot, 0)); // partial, wide, updating or store
+	}
+	EXPECT_EQ(trace_load_address(0x7c60502e, 0x1234, slot).value(), slot);
+	EXPECT_EQ(trace_load_address(0x7c7b502e, 0xfffffffcu, 4).value(), 0u);
 }

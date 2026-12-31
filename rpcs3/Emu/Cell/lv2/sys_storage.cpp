@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/CPU/CPUThread.h"
 #include "Emu/IdManager.h"
 #include "Emu/System.h"
 #include "Emu/emu_callbacks.h"
@@ -36,6 +37,7 @@ namespace
 		xmb_bdvd::media_state xmb_media;
 		xmb_bdvd::trace_session trace;
 		xmb_bdvd::drive_probe probe;
+		xmb_bdvd::service_read service_read;
 		shared_ptr<lv2_storage> trace_drive;
 		shared_ptr<lv2_event_queue> trace_queue;
 		u32 context_word = 0;
@@ -96,7 +98,7 @@ namespace
 		}
 
 		manager.trace.sent = true;
-		manager.probe.armed = xmb_bdvd::requested_mode() == xmb_bdvd::trace_mode::bind && manager.probe.polled;
+		manager.probe.armed = xmb_bdvd::binds_drive(xmb_bdvd::requested_mode()) && manager.probe.polled;
 		sys_storage.notice("XMB: sent one manual BD event (queue=0x%x, profile=0x%x)", id, xmb_bdvd::ps3_bd_profile);
 	}
 
@@ -137,6 +139,28 @@ namespace
 		return {};
 	}
 
+	u32 current_worker()
+	{
+		const auto* cpu = cpu_thread::get_current();
+		return cpu ? cpu->id : 0;
+	}
+
+	// Revalidate guest words and object identities even when IDs are recycled.
+	bool live_drive(const storage_manager& manager, u32 source)
+	{
+		const auto& probe = manager.probe;
+		if (!manager.trace.sent || !manager.xmb_media.present || !Emu.IsRunning() ||
+			g_cfg.core.ppu_decoder != ppu_decoder_type::_static || drive_word(source) != 0u)
+		{
+			return false;
+		}
+
+		const auto drive = get_xmb_drive(probe.fd);
+		const auto queue = drive ? idm::get_unlocked<lv2_obj, lv2_event_queue>(drive->xmb_queue_id.load()) : shared_ptr<lv2_event_queue>{};
+		return drive && drive.get() == manager.trace_drive.get() && queue && queue.get() == manager.trace_queue.get() &&
+			queue->type == SYS_PPU_QUEUE && drive_word(probe.fd_slot) == probe.fd && drive_word(probe.context) == manager.context_word;
+	}
+
 	// Learn only from a successful async request, after completion delivery.
 	// Merely opening the drive or seeing a pointer on a different job is insufficient.
 	void observe_reply(storage_manager& manager, u32 fd, u64 cmd, const xmb_bdvd::reply& reply,
@@ -146,6 +170,11 @@ namespace
 		if (!manager.trace.enabled || probe.fd != fd || manager.trace_drive.get() != drive.get())
 		{
 			return;
+		}
+		if (manager.service_read.worker && manager.trace_queue.get() == queue.get() &&
+			manager.service_read.complete(current_worker(), reply.disc_info, reply.size))
+		{
+			sys_storage.notice("XMB: disc-info delivered, watching this worker's BD slot reads");
 		}
 		if (cmd == xmb_bdvd::get_profile && manager.learning)
 		{
@@ -249,6 +278,7 @@ void xmb_bdvd::observe_service(bool bd, u32 base)
 {
 	auto& manager = g_fxo->get<storage_manager>();
 	std::lock_guard lock(manager.xmb_mutex);
+	manager.service_read = {};
 	(bd ? manager.probe.bd_service : manager.probe.service) = base;
 	trace_service_slot(manager, bd ? "BD polling entry" : "polling entry");
 }
@@ -266,20 +296,37 @@ u32 xmb_bdvd::bind_disc_info(u32 driver, u32 source)
 	std::lock_guard lock(manager.xmb_mutex);
 	auto& probe = manager.probe;
 	trace_service_slot(manager, "read disc info");
-	const auto drive = get_xmb_drive(probe.fd);
-	const auto queue = drive ? idm::get_unlocked<lv2_obj, lv2_event_queue>(drive->xmb_queue_id.load()) : shared_ptr<lv2_event_queue>{};
-	const bool live = drive && drive.get() == manager.trace_drive.get() && queue && queue.get() == manager.trace_queue.get() &&
-		queue->type == SYS_PPU_QUEUE && drive_word(probe.fd_slot) == probe.fd && drive_word(probe.context) == manager.context_word;
+	const auto mode = requested_mode();
+	const bool live = live_drive(manager, source);
 	const bool match = probe.matches(driver, source);
 	probe.armed = false;
-	if (!match || !live || !manager.trace.sent || !manager.xmb_media.present || drive_word(source) != 0u ||
-		requested_mode() != trace_mode::bind || !Emu.IsRunning() || g_cfg.core.ppu_decoder != ppu_decoder_type::_static)
+	if (!match || !live || !binds_drive(mode))
 	{
 		sys_storage.notice("XMB: BD argument unchanged (match=%d, live=%d, source=0x%x)", match, live, source);
 		return 0;
 	}
+	if (mode == trace_mode::service && probe.context == probe.fd_slot)
+	{
+		manager.service_read = {.worker = current_worker()};
+	}
 	sys_storage.notice("XMB: passing verified drive context to one READ DISC INFORMATION request");
 	return probe.context;
+}
+
+u32 xmb_bdvd::reload_drive(u32 driver, u32 source)
+{
+	auto& manager = g_fxo->get<storage_manager>();
+	std::lock_guard lock(manager.xmb_mutex);
+	if (requested_mode() != trace_mode::service || !manager.service_read.allows(current_worker(), manager.probe, driver, source))
+	{
+		return 0;
+	}
+	if (!live_drive(manager, source))
+	{
+		manager.service_read = {};
+		return 0;
+	}
+	return manager.probe.context;
 }
 
 static void update_xmb_disc_menu(bool loaded)
@@ -295,6 +342,7 @@ void xmb_bdvd::start_session()
 	const auto mode = g_cfg.core.ppu_decoder == ppu_decoder_type::_static ? requested_mode() : trace_mode::off;
 	manager.trace = {.enabled = mode != trace_mode::off};
 	manager.probe = {};
+	manager.service_read = {};
 	manager.trace_drive.reset();
 	manager.trace_queue.reset();
 	manager.learning = false;
@@ -340,6 +388,7 @@ bool xmb_bdvd::eject()
 
 	manager.xmb_media.set_present(false);
 	manager.probe.armed = false;
+	manager.service_read = {};
 	trace_service_slot(manager, "eject");
 	trace_xmb_core("eject");
 	update_xmb_disc_menu(false);
@@ -373,9 +422,10 @@ error_code sys_storage_open(u64 device, u64 mode, vm::ptr<u32> fd, u64 flags)
 			std::lock_guard lock(manager.xmb_mutex);
 			auto& probe = manager.probe;
 			probe = {.service = probe.service, .bd_service = probe.bd_service, .fd_slot = fd.addr(), .fd = id};
+			manager.service_read = {};
 			manager.trace_drive = get_xmb_drive(id);
 			manager.trace_queue.reset();
-			manager.learning = manager.trace.enabled && !manager.trace.polled && xmb_bdvd::requested_mode() == xmb_bdvd::trace_mode::bind;
+			manager.learning = manager.trace.enabled && !manager.trace.polled && xmb_bdvd::binds_drive(xmb_bdvd::requested_mode());
 			trace_service_slot(manager, "open");
 		}
 		return CELL_OK;
@@ -396,6 +446,7 @@ error_code sys_storage_close(u32 fd)
 		if (manager.probe.fd == fd)
 		{
 			manager.probe.armed = false;
+			manager.service_read = {};
 			manager.learning = false;
 			manager.trace_drive.reset();
 			manager.trace_queue.reset();
@@ -494,6 +545,10 @@ error_code sys_storage_async_configure(u32 fd, u32 io_buf, u32 equeue_id, u32 un
 			}
 
 			std::lock_guard lock(manager.xmb_mutex);
+			if (manager.probe.fd == fd && manager.trace_queue.get() != queue.get())
+			{
+				manager.service_read = {};
+			}
 			drive->xmb_queue_id = equeue_id;
 			return CELL_OK;
 		}
@@ -818,6 +873,10 @@ error_code sys_storage_configure_medium_event(u32 fd, u32 equeue_id, u32 c)
 		std::lock_guard lock(manager.xmb_mutex);
 		if (manager.trace.enabled)
 		{
+			if (manager.listener.get() != q.get())
+			{
+				manager.service_read = {};
+			}
 			manager.listener_id = equeue_id;
 			manager.listener = std::move(q);
 		}

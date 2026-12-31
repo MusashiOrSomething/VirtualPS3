@@ -11,7 +11,7 @@ namespace xmb_bdvd
 {
 	// The normal build stays poll-only. Opt in for one process, with no
 	// persistent setting and no changes to LLVM's generated code or cache.
-	enum class trace_mode { off, full, event_only, bind };
+	enum class trace_mode { off, full, event_only, bind, service };
 
 	constexpr trace_mode parse_trace_mode(std::string_view value)
 	{
@@ -24,12 +24,21 @@ namespace xmb_bdvd
 		{
 			return trace_mode::bind;
 		}
+		if (value == "service")
+		{
+			return trace_mode::service;
+		}
 		return value == "1" ? trace_mode::full : trace_mode::off;
+	}
+
+	constexpr bool binds_drive(trace_mode mode)
+	{
+		return mode == trace_mode::bind || mode == trace_mode::service;
 	}
 
 	constexpr bool full_profile(trace_mode mode)
 	{
-		return mode == trace_mode::full || mode == trace_mode::bind;
+		return mode == trace_mode::full || binds_drive(mode);
 	}
 
 	inline trace_mode requested_mode()
@@ -79,10 +88,43 @@ namespace xmb_bdvd
 			return base >= 0x10000 && !(base & 3) && base <= 0xffffffbcu ? base + 0x40 : 0;
 		}
 
+		constexpr bool same_drive(u32 entry, u32 source) const
+		{
+			return polled && context && driver == entry && entry && fd && fd_slot &&
+				service == bd_service && source && source == slot();
+		}
+
 		constexpr bool matches(u32 entry, u32 source) const
 		{
-			return armed && polled && context && driver == entry && entry && fd && fd_slot &&
-				service == bd_service && source && source == slot();
+			return armed && same_drive(entry, source);
+		}
+	};
+
+	// The original bind is single-use. Later reads of that exact field are
+	// eligible only in the worker that completed the 34-byte disc-info query.
+	struct service_read
+	{
+		u32 worker = 0;
+		bool completed = false;
+
+		constexpr bool complete(u32 thread, bool disc_info, u32 size)
+		{
+			if (!worker || worker != thread || completed)
+			{
+				return false;
+			}
+			if (!disc_info || size != 34)
+			{
+				worker = 0;
+				return false;
+			}
+			completed = true;
+			return true;
+		}
+
+		constexpr bool allows(u32 thread, const drive_probe& probe, u32 driver, u32 source) const
+		{
+			return completed && worker && thread == worker && probe.context == probe.fd_slot && probe.same_drive(driver, source);
 		}
 	};
 
@@ -130,11 +172,30 @@ namespace xmb_bdvd
 	void observe_service(bool bd, u32 base);
 	u32 profile_slot();
 	u32 bind_disc_info(u32 driver, u32 source);
+	u32 reload_drive(u32 driver, u32 source);
+
+	constexpr bool indexed_word(u32 op)
+	{
+		return (op & 0xfc0007ff) == 0x7c00002e || (op & 0xfc0007ff) == 0x7c0002aa; // lwzx / lwax
+	}
+
+	constexpr bool service_load(u32 op, u32 slot, std::optional<u32> address, u64 result)
+	{
+		// Only a full, non-updating word load that actually returned zero.
+		return slot && address == slot && !result &&
+			((op >> 26) == 32 || (op & 0xfc000003) == 0xe8000002 || indexed_word(op)); // lwz / lwa / indexed
+	}
 
 	// Only inspect ordinary non-updating, immediate integer loads. The PPU
 	// interpreter still executes the original operation with its normal rules.
-	constexpr std::optional<u32> trace_load_address(u32 op, u64 base)
+	constexpr std::optional<u32> trace_load_address(u32 op, u64 base, u64 index)
 	{
+		const u32 ra = (op >> 16) & 31;
+		const u32 start = ra ? static_cast<u32>(base) : 0u;
+		if (indexed_word(op))
+		{
+			return start + static_cast<u32>(index);
+		}
 		switch (op >> 26)
 		{
 		case 32: // lwz
@@ -153,8 +214,7 @@ namespace xmb_bdvd
 			return {};
 		}
 
-		const u32 ra = (op >> 16) & 31;
-		return (ra ? static_cast<u32>(base) : 0u) + static_cast<u32>(static_cast<s16>(op));
+		return start + static_cast<u32>(static_cast<s16>(op));
 	}
 
 	// StorageDriverAccess can receive a null first argument before it calls

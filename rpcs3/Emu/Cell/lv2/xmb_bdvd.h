@@ -28,6 +28,7 @@ namespace xmb_bdvd
 		alignas(8) std::array<u8, 34> bytes{};
 		u32 size = 0;
 		bool media_poll = false;
+		bool disc_info = false;
 	};
 
 	// A folder-backed disc has no raw sectors. Only answer identification
@@ -63,7 +64,7 @@ namespace xmb_bdvd
 			{
 				// Finalized read-only disc with one session and one track.
 				// The two-byte length excludes itself, even on a short read.
-				return {{0, 32, 0x0e, 1, 1, 1, 1}, allocation < 34 ? allocation : 34};
+				return {{0, 32, 0x0e, 1, 1, 1, 1}, allocation < 34 ? allocation : 34, false, true};
 			}
 			break;
 		}

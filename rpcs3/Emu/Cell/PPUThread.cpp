@@ -2862,7 +2862,18 @@ void ppu_thread::exec_task()
 		const u32 driver = storage_entry();
 		ppu_log.notice("XMB: stepping MediaDetect (storage=0x%x)", driver);
 		xmb_bdvd::caller_history caller;
+		const auto log_caller = [&](const char* stage)
+		{
+			caller.visit([&](const xmb_bdvd::caller_history::step& item)
+			{
+				ppu_log.notice("XMB: %s pc=0x%x op=%u dest=%u src=%u load=%d addr=0x%x zero=%d",
+					stage, item.pc, item.opcode, item.target, item.source, item.address.has_value(), item.address.value_or(0), item.zero);
+			});
+		};
 		bool reported_null = false;
+		u32 fault_pc = 0;
+		u32 service_slot = 0;
+		u32 reloads = 0;
 		u32 remaining = 4;
 		while (!test_stopped())
 		{
@@ -2871,7 +2882,8 @@ void ppu_thread::exec_task()
 			const auto fn = reinterpret_cast<ppu_intrp_func*>(vm::g_exec_addr + u64{cia} * 2);
 			const u32 instruction = *op;
 			const u32 ra = (instruction >> 16) & 31;
-			const auto load = xmb_bdvd::trace_load_address(instruction, gpr[ra]);
+			const u32 rt = (instruction >> 21) & 31;
+			const auto load = xmb_bdvd::trace_load_address(instruction, gpr[ra], gpr[(instruction >> 11) & 31]);
 			if (driver && cia == driver && remaining)
 			{
 				--remaining;
@@ -2880,11 +2892,7 @@ void ppu_thread::exec_task()
 				if (null_arg && !reported_null)
 				{
 					reported_null = true;
-					caller.visit([](const xmb_bdvd::caller_history::step& item)
-					{
-						ppu_log.notice("XMB: caller pc=0x%x op=%u dest=%u src=%u load=%d addr=0x%x zero=%d",
-							item.pc, item.opcode, item.target, item.source, item.address.has_value(), item.address.value_or(0), item.zero);
-					});
+					log_caller("caller");
 
 					const u32 source = caller.disc_info_source(driver, lr);
 					std::array<u8, 10> cdb{};
@@ -2893,11 +2901,14 @@ void ppu_thread::exec_task()
 						vm::check_addr(gpr[9], vm::page_writable, 4) &&
 						vm::try_access(static_cast<u32>(gpr[5]), cdb.data(), sizeof(cdb), false) && cdb[0] == 0x51 && !(cdb[1] & 7))
 					{
-						// Only in explicit bind mode. Pass the live drive to this
-						// one call. Never change the guest slot or its code.
+						// Only this verified disc-info call can establish the source.
 						if (const u32 context = xmb_bdvd::bind_disc_info(driver, source))
 						{
 							gpr[3] = context;
+							if (xmb_bdvd::requested_mode() == xmb_bdvd::trace_mode::service)
+							{
+								service_slot = source;
+							}
 						}
 					}
 					else
@@ -2910,6 +2921,12 @@ void ppu_thread::exec_task()
 			// Still pause before any low unmapped read. Never skip the load.
 			if (load && *load < 0x10000 && !vm::check_addr(*load, vm::page_readable))
 			{
+				if (fault_pc != cia)
+				{
+					fault_pc = cia;
+					ppu_log.notice("XMB: before pause (service slot=0x%x, reloads=%u)", service_slot, reloads);
+					log_caller("before pause");
+				}
 				ppu_log.warning("XMB: trace paused before unmapped read (pc=0x%x, lr=0x%x, op=%u, base_reg=%u, base_zero=%d, address=0x%x)",
 					cia, lr, instruction >> 26, ra, !gpr[ra], *load);
 				state += cpu_flag::dbg_global_pause;
@@ -2920,11 +2937,35 @@ void ppu_thread::exec_task()
 			const u32 pc = cia;
 			const u32 old_arg = static_cast<u32>(gpr[3]);
 			fn->fn(*this, {instruction}, op, &ppu_ret);
-			if (driver && remaining && !reported_null)
+
+			// The real load must have retired and read a zero word from the
+			// proven slot. Never populate guest RAM or repair arbitrary nulls.
+			if (service_slot && cia == pc + 4 && load == service_slot && gpr[rt])
 			{
-				caller.record(pc, instruction, load, old_arg, gpr);
+				// VSH supplied its own value. Leave this worker alone from here on.
+				ppu_log.notice("XMB: native BD service value observed at pc=0x%x", pc);
+				service_slot = 0;
 			}
+			else if (service_slot && cia == pc + 4 && xmb_bdvd::service_load(instruction, service_slot, load, gpr[rt]))
+			{
+				const u32 context = xmb_bdvd::reload_drive(driver, service_slot);
+				if (reloads < 8)
+				{
+					ppu_log.notice("XMB: BD slot read pc=0x%x dest=%u supplied=%d", pc, rt, context != 0);
+				}
+				if (context)
+				{
+					gpr[rt] = context;
+					++reloads;
+				}
+				else
+				{
+					service_slot = 0;
+				}
+			}
+			caller.record(pc, instruction, load, old_arg, gpr);
 		}
+		ppu_log.notice("XMB: MediaDetect dispatch ended (reloads=%u)", reloads);
 		return;
 	}
 
