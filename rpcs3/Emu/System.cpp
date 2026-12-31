@@ -1885,7 +1885,7 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 		{
 			g_cfg.core.ppu_decoder.set(ppu_decoder_type::_static);
 			const auto mode = xmb_bdvd::requested_mode();
-			sys_log.notice("XMB: Disc11 interpreter trace requested for this VSH boot (full profile=%d, bind=%d, service=%d)",
+			sys_log.notice("XMB: Disc12 interpreter trace requested for this VSH boot (full profile=%d, bind=%d, service=%d)",
 				xmb_bdvd::full_profile(mode), xmb_bdvd::binds_drive(mode), mode == xmb_bdvd::trace_mode::service);
 		}
 

@@ -2,6 +2,7 @@
 #include "sys_sync.h"
 #include "sys_fs.h"
 #include "xmb_bdvd.h"
+#include "xmb_disc_trace.h"
 #include "sys_memory.h"
 #include "util/asm.hpp"
 
@@ -1482,6 +1483,27 @@ lv2_file::open_result_t lv2_file::open(std::string_view vpath, s32 flags, s32 /*
 	return {.error = error, .ppath = std::move(path), .real_path = std::move(local_path), .file = std::move(file), .type = type};
 }
 
+// Observe guest syscalls only. Host-side validation of a disc folder does
+// not imply that the XMB has requested any of the game's metadata.
+static void trace_disc_file(std::string_view path, const char* operation, u64 bytes = 0, std::optional<u32> status = {})
+{
+	if (auto* watch = xmb_bdvd::active_watch())
+	{
+		const auto label = xmb_bdvd::disc_label(path);
+		if (watch->file(label, bytes != 0 && status == 0u))
+		{
+			if (status)
+			{
+				sys_fs.notice("XMB: guest %s %s bytes=%llu status=0x%x", operation, label, bytes, *status);
+			}
+			else
+			{
+				sys_fs.notice("XMB: guest %s %s", operation, label);
+			}
+		}
+	}
+}
+
 error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<u32> fd, s32 mode, vm::cptr<void> arg, u64 size)
 {
 	lv2_obj::sleep(ppu);
@@ -1499,6 +1521,7 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
 
 	if (error)
 	{
+		trace_disc_file(vpath, "open", 0, error);
 		if (error == CELL_EEXIST)
 		{
 			return not_an_error(CELL_EEXIST);
@@ -1523,10 +1546,12 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
 	{
 		ppu.check_state();
 		*fd = id;
+		trace_disc_file(vpath, "open", 0, 0);
 		return CELL_OK;
 	}
 
 	// Out of file descriptors
+	trace_disc_file(vpath, "open", 0, CELL_EMFILE);
 	return {CELL_EMFILE, path};
 }
 
@@ -1601,6 +1626,11 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 	ppu.check_state();
 
 	*nread = read_bytes;
+
+	if (file->mp == &g_mp_sys_dev_bdvd)
+	{
+		trace_disc_file(file->name.data(), "read", read_bytes, failure ? u32{CELL_EFSSPECIFIC} : 0u);
+	}
 
 	if (failure)
 	{
@@ -1784,6 +1814,7 @@ error_code sys_fs_opendir(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u32> fd)
 		return {path_error, vpath};
 	}
 
+	trace_disc_file(vpath, "opendir probe");
 	std::string processed_path;
 	std::vector<std::string> ext;
 	const std::string local_path = vfs::get(vpath, &ext, &processed_path);
@@ -2029,6 +2060,7 @@ error_code sys_fs_stat(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<CellFsStat>
 		return {path_error, vpath};
 	}
 
+	trace_disc_file(vpath, "stat probe");
 	const std::string local_path = vfs::get(vpath);
 
 	const auto& mp = g_fxo->get<lv2_fs_mount_info_map>().lookup(vpath);
@@ -2614,6 +2646,10 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 		{
 			const u64 read_end = file->schedule_read(done_size, op_start, op_pos);
 			rlock.unlock();
+			if (file->mp == &g_mp_sys_dev_bdvd)
+			{
+				trace_disc_file(file->name.data(), "pread", done_size, 0);
+			}
 			lv2_file::wait_read(ppu, read_end);
 		}
 

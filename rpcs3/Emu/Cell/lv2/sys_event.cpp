@@ -11,10 +11,27 @@
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/timers.hpp"
 #include "sys_process.h"
+#include "xmb_disc_trace.h"
 
 #include "util/asm.hpp"
 
 LOG_CHANNEL(sys_event);
+
+// Match sends to receives on the same queue. Limit logging to the drive
+// workers and short event codes (-1 for opaque data). Never dump messages.
+static void trace_disc_event(ppu_thread& ppu, const char* operation, u32 queue, u64 code, u32 status = 0)
+{
+	if (auto* watch = xmb_bdvd::active_watch())
+	{
+		const auto name = ppu.ppu_tname.load();
+		if (name && xmb_bdvd::disc_worker(*name) &&
+			watch->take(name->starts_with("x3::_Polling") ? watch->polls : watch->events))
+		{
+			sys_event.notice("XMB: %s %s queue=0x%x code=%d status=0x%x", *name, operation, queue,
+				code <= 0xffff ? static_cast<s32>(code) : -1, status);
+		}
+	}
+}
 
 lv2_event_queue::lv2_event_queue(u32 protocol, s32 type, s32 size, u64 name, u64 ipc_key) noexcept
 	: id(idm::last_id<lv2_event_queue>())
@@ -466,6 +483,13 @@ error_code sys_event_queue_tryreceive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sy
 
 	std::copy_n(events.begin(), count, event_array.get_ptr());
 	*number = count;
+	if (count && xmb_bdvd::active_watch())
+	{
+		for (s32 i = 0; i < count; ++i)
+		{
+			trace_disc_event(ppu, "tryreceive", equeue_id, events[i].data1);
+		}
+	}
 
 	return CELL_OK;
 }
@@ -523,6 +547,7 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 	}
 	else
 	{
+		trace_disc_event(ppu, "receive", equeue_id, ppu.gpr[5]);
 		return CELL_OK;
 	}
 
@@ -604,6 +629,10 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 		}
 	}
 
+	if (!ppu.gpr[3])
+	{
+		trace_disc_event(ppu, "wake", equeue_id, ppu.gpr[5]);
+	}
 	return not_an_error(ppu.gpr[3]);
 }
 
@@ -790,6 +819,7 @@ error_code sys_event_port_send(u32 eport_id, u64 data1, u64 data2, u64 data3)
 	sys_event.trace("sys_event_port_send(eport_id=0x%x, data1=0x%llx, data2=0x%llx, data3=0x%llx)", eport_id, data1, data2, data3);
 
 	bool notified_thread = false;
+	u32 target_queue = 0;
 
 	const auto port = idm::check<lv2_obj, lv2_event_port>(eport_id, [&, notify = lv2_obj::notify_all_t()](lv2_event_port& port) -> CellError
 	{
@@ -802,6 +832,7 @@ error_code sys_event_port_send(u32 eport_id, u64 data1, u64 data2, u64 data3)
 
 		if (lv2_obj::check(port.queue))
 		{
+			target_queue = port.queue->id;
 			const u64 source = port.name ? port.name : (u64{process_getpid() + 0u} << 32) | u64{eport_id};
 
 			return port.queue->send(source, data1, data2, data3, &notified_thread, ppu && port.queue->type == SYS_PPU_QUEUE ? &port : nullptr);
@@ -813,6 +844,11 @@ error_code sys_event_port_send(u32 eport_id, u64 data1, u64 data2, u64 data3)
 	if (!port)
 	{
 		return CELL_ESRCH;
+	}
+
+	if (ppu && target_queue)
+	{
+		trace_disc_event(*ppu, "send", target_queue, data1, static_cast<u32>(port.ret));
 	}
 
 	if (ppu && notified_thread)

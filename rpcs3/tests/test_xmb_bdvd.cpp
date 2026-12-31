@@ -611,3 +611,86 @@ TEST(XmbBdvd, ServiceUsesOnlyExactEmptyWordLoads)
 	EXPECT_EQ(trace_load_address(0x7c60502e, 0x1234, slot).value(), slot);
 	EXPECT_EQ(trace_load_address(0x7c7b502e, 0xfffffffcu, 4).value(), 0u);
 }
+
+TEST(XmbBdvd, SpeedHintRequiresCompletePacketAndHasNoDataReply)
+{
+	using namespace xmb_bdvd;
+	std::array<u8, 12> packet{0xbb, 0, 0x12, 0x34, 0xff, 0xff};
+	EXPECT_EQ(speed_hint(atapi, packet).value(), 0x1234u);
+	EXPECT_EQ(identify(atapi, packet).size, 0u);
+	for (usz size = 0; size < packet.size(); ++size)
+	{
+		EXPECT_FALSE(speed_hint(atapi, std::span<const u8>(packet).first(size)));
+	}
+	EXPECT_FALSE(speed_hint(get_profile, packet));
+	packet[2] = packet[3] = 0;
+	EXPECT_EQ(speed_hint(atapi, packet).value(), 0u);
+	packet[2] = packet[3] = 0xff;
+	EXPECT_EQ(speed_hint(atapi, packet).value(), 0xffffu);
+	packet[0] = 0x51;
+	EXPECT_FALSE(speed_hint(atapi, packet));
+}
+
+TEST(XmbBdvd, GuestDiscLabelsExcludeHostAndDigitalPaths)
+{
+	using namespace xmb_bdvd;
+	EXPECT_EQ(disc_label("/dev_bdvd/"), "disc root");
+	EXPECT_EQ(disc_label("/dev_bdvd/PS3_GAME"), "PS3_GAME");
+	EXPECT_EQ(disc_label("/dev_bdvd/PS3_DISC.SFB"), "PS3_DISC.SFB");
+	EXPECT_EQ(disc_label("//dev_bdvd//PS3_GAME/PARAM.SFO"), "PARAM.SFO");
+	EXPECT_EQ(disc_label("/dev_bdvd/PS3_GAME/ICON0.PNG"), "ICON0.PNG");
+	EXPECT_EQ(disc_label("/dev_bdvd/PS3_GAME/USRDIR/EBOOT.BIN"), "EBOOT.BIN");
+	EXPECT_EQ(disc_label("/dev_bdvd/PS3_GAME/USRDIR/PARAM.SFO"), "other");
+	EXPECT_EQ(disc_label("/dev_bdvd/PS3_GAME/ICON0.PNG.old"), "other");
+	EXPECT_TRUE(disc_label("/dev_bdvd2/PS3_GAME/PARAM.SFO").empty());
+	EXPECT_TRUE(disc_label("/dev_hdd0/game/TEST12345/ICON0.PNG").empty());
+	EXPECT_TRUE(disc_label("C:/dev_bdvd/PS3_GAME/PARAM.SFO").empty());
+}
+
+TEST(XmbBdvd, RepeatedLookupsCannotHideFirstMetadataReads)
+{
+	xmb_bdvd::disc_watch watch;
+	for (u32 i = 0; i < 64; ++i)
+	{
+		EXPECT_EQ(watch.file("other", true), i < 32);
+		EXPECT_EQ(watch.file("PARAM.SFO", false), i < 32);
+		EXPECT_EQ(watch.file("ICON0.PNG", false), i < 32);
+	}
+	EXPECT_FALSE(watch.title_read.load());
+	EXPECT_FALSE(watch.icon_read.load());
+	EXPECT_TRUE(watch.file("PARAM.SFO", true));
+	EXPECT_TRUE(watch.title_read.load());
+	EXPECT_FALSE(watch.icon_read.load());
+	EXPECT_FALSE(watch.file("PARAM.SFO", true));
+	EXPECT_TRUE(watch.file("ICON0.PNG", true));
+	EXPECT_TRUE(watch.icon_read.load());
+	watch.active = true;
+	watch.reset();
+	EXPECT_FALSE(watch.active.load());
+	EXPECT_FALSE(watch.title_read.load());
+	EXPECT_FALSE(watch.icon_read.load());
+	EXPECT_TRUE(watch.file("ICON0.PNG", false));
+}
+
+TEST(XmbBdvd, DriveEventTraceIsScopedAndBounded)
+{
+	using namespace xmb_bdvd;
+	EXPECT_TRUE(disc_worker("x3::_MediaDetect"));
+	EXPECT_TRUE(disc_worker("x3::_EventHandlerService"));
+	EXPECT_TRUE(disc_worker("x3::_EventHandler"));
+	EXPECT_TRUE(disc_worker("x3::_xEventHandlerCallBack"));
+	EXPECT_TRUE(disc_worker("x3::_PollingServcieBDVD"));
+	EXPECT_FALSE(disc_worker("x3::_EventHandlerOther"));
+	EXPECT_FALSE(disc_worker("ScePafJob"));
+	disc_watch watch;
+	for (u32 i = 0; i < 64; ++i)
+	{
+		EXPECT_EQ(watch.take(watch.polls), i < 32);
+	}
+	EXPECT_TRUE(watch.take(watch.events));
+	EXPECT_TRUE(watch.take(watch.callbacks));
+	watch.reset();
+	EXPECT_EQ(watch.callbacks.load(), 0u);
+	EXPECT_EQ(watch.events.load(), 0u);
+	EXPECT_EQ(watch.polls.load(), 0u);
+}

@@ -3,6 +3,7 @@
 #include "util/types.hpp"
 
 #include <array>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -22,6 +23,19 @@ namespace xmb_bdvd
 	constexpr u64 insertion_data = u64{ps3_bd_profile} << 32;
 	constexpr u64 get_profile = 0x11;
 	constexpr u64 atapi = 0x01;
+	constexpr u8 set_cd_speed = 0xbb;
+	constexpr u32 speed_packet_size = 12;
+
+	// MMC SET CD SPEED has no data phase. Bytes 2 and 3 hold the read
+	// speed hint in kB/s. A folder-backed drive has no spindle to adjust.
+	constexpr std::optional<u32> speed_hint(u64 cmd, std::span<const u8> packet)
+	{
+		if (cmd != atapi || packet.size() < speed_packet_size || packet[0] != set_cd_speed)
+		{
+			return {};
+		}
+		return (u32{packet[2]} << 8) | packet[3];
+	}
 
 	struct reply
 	{

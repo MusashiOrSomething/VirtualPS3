@@ -36,6 +36,7 @@ namespace
 		std::mutex xmb_mutex;
 		xmb_bdvd::media_state xmb_media;
 		xmb_bdvd::trace_session trace;
+		xmb_bdvd::disc_watch watch;
 		xmb_bdvd::drive_probe probe;
 		xmb_bdvd::service_read service_read;
 		shared_ptr<lv2_storage> trace_drive;
@@ -91,8 +92,11 @@ namespace
 
 		// Use the medium listener registered by VSH. Its separate BDVD IPC
 		// queue handles internal messages and is not a second target.
+		// A waiting PPU can resume before send returns.
+		manager.watch.active = xmb_bdvd::requested_mode() == xmb_bdvd::trace_mode::service;
 		if (const auto error = q->send(0, 3, xmb_bdvd::insertion_data, BDVD_DRIVE))
 		{
+			manager.watch.active = false;
 			sys_storage.warning("XMB: trace listener busy or closed (error=0x%x)", +error);
 			return;
 		}
@@ -207,8 +211,9 @@ namespace
 	}
 
 	// An empty result leaves unknown commands to the upstream stub.
-	std::optional<error_code> xmb_identify_disc(const xmb_bdvd::media_state& media, xmb_bdvd::reply& reply, u64 cmd, vm::ptr<void> in, u64 inlen, vm::ptr<void> out, u64 outlen)
+	std::optional<error_code> xmb_identify_disc(const storage_manager& manager, xmb_bdvd::reply& reply, u64 cmd, vm::ptr<void> in, u64 inlen, vm::ptr<void> out, u64 outlen)
 	{
+		const auto& media = manager.xmb_media;
 		std::array<u8, 10> cdb{};
 		if (cmd == xmb_bdvd::atapi)
 		{
@@ -224,6 +229,27 @@ namespace
 
 		const char* mode = std::getenv("VIRTUALPS3_XMB_PASSIVE");
 		const bool passive = mode && std::string_view(mode) == "1";
+		if (cmd == xmb_bdvd::atapi && cdb[0] == xmb_bdvd::set_cd_speed && manager.watch.active && !passive && media.present)
+		{
+			// Preserve ten-byte transfers for other commands. Validate the
+			// complete speed packet, even if VSH provided an output buffer.
+			std::array<u8, xmb_bdvd::speed_packet_size> packet{};
+			if (inlen < packet.size())
+			{
+				return CELL_EINVAL;
+			}
+			if (!vm::try_access(in.addr(), packet.data(), sizeof(packet), false))
+			{
+				return CELL_EFAULT;
+			}
+			const auto hint = xmb_bdvd::speed_hint(cmd, packet);
+			if (!hint)
+			{
+				return CELL_EINVAL;
+			}
+			sys_storage.notice("XMB: SET CD SPEED read hint=0x%x (no data)", *hint);
+			return CELL_OK;
+		}
 		reply = media.prepare(cmd, cdb, passive);
 		if (!media.present && cmd == xmb_bdvd::atapi && cdb[0] == 0x51)
 		{
@@ -231,7 +257,8 @@ namespace
 		}
 		if (!reply.size)
 		{
-			sys_storage.notice("XMB: unhandled BD command 0x%llx (opcode=0x%x, outlen=0x%llx)", cmd, cdb[0], outlen);
+			sys_storage.warning("XMB: unhandled BD command 0x%llx (opcode=0x%x, inlen=0x%llx, outlen=0x%llx), using existing fallback",
+				cmd, cdb[0], inlen, outlen);
 			return std::nullopt;
 		}
 
@@ -281,6 +308,16 @@ void xmb_bdvd::observe_service(bool bd, u32 base)
 	manager.service_read = {};
 	(bd ? manager.probe.bd_service : manager.probe.service) = base;
 	trace_service_slot(manager, bd ? "BD polling entry" : "polling entry");
+}
+
+xmb_bdvd::disc_watch* xmb_bdvd::active_watch()
+{
+	if (!has_xmb_drive())
+	{
+		return nullptr;
+	}
+	auto& watch = g_fxo->get<storage_manager>().watch;
+	return watch.active.load() ? &watch : nullptr;
 }
 
 u32 xmb_bdvd::profile_slot()
@@ -341,6 +378,7 @@ void xmb_bdvd::start_session()
 	std::lock_guard lock(manager.xmb_mutex);
 	const auto mode = g_cfg.core.ppu_decoder == ppu_decoder_type::_static ? requested_mode() : trace_mode::off;
 	manager.trace = {.enabled = mode != trace_mode::off};
+	manager.watch.reset();
 	manager.probe = {};
 	manager.service_read = {};
 	manager.trace_drive.reset();
@@ -386,6 +424,7 @@ bool xmb_bdvd::eject()
 		return false;
 	}
 
+	manager.watch.active = false;
 	manager.xmb_media.set_present(false);
 	manager.probe.armed = false;
 	manager.service_read = {};
@@ -514,7 +553,7 @@ error_code sys_storage_send_device_command(u32 dev_handle, u64 cmd, vm::ptr<void
 		auto& manager = g_fxo->get<storage_manager>();
 		std::lock_guard lock(manager.xmb_mutex);
 		xmb_bdvd::reply reply;
-		if (const auto result = xmb_identify_disc(manager.xmb_media, reply, cmd, in, inlen, out, outlen))
+		if (const auto result = xmb_identify_disc(manager, reply, cmd, in, inlen, out, outlen))
 		{
 			if (!*result)
 			{
@@ -576,7 +615,7 @@ error_code sys_storage_async_send_device_command(u32 dev_handle, u64 cmd, vm::pt
 		}
 
 		xmb_bdvd::reply reply;
-		const auto status = xmb_identify_disc(manager.xmb_media, reply, cmd, in, inlen, out, outlen);
+		const auto status = xmb_identify_disc(manager, reply, cmd, in, inlen, out, outlen);
 		if (status && *status)
 		{
 			return *status;

@@ -2824,6 +2824,13 @@ void ppu_thread::exec_task()
 	if (trace_disc && cia == entry_func.addr)
 	{
 		const auto name = ppu_tname.load();
+		if (*name == "x3::_xEventHandlerCallBack")
+		{
+			if (auto* watch = xmb_bdvd::active_watch(); watch && watch->take(watch->callbacks))
+			{
+				ppu_log.notice("XMB: event callback started");
+			}
+		}
 		if (*name == "x3::_PollingService" || *name == "x3::_PollingServcieBDVD")
 		{
 			xmb_bdvd::observe_service(*name == "x3::_PollingServcieBDVD", static_cast<u32>(gpr[3]));
@@ -2966,6 +2973,11 @@ void ppu_thread::exec_task()
 			caller.record(pc, instruction, load, old_arg, gpr);
 		}
 		ppu_log.notice("XMB: MediaDetect dispatch ended (reloads=%u)", reloads);
+		if (const auto* watch = xmb_bdvd::active_watch())
+		{
+			ppu_log.notice("XMB: at dispatch end callbacks=%u PARAM.SFO read=%d ICON0.PNG read=%d (still watching)",
+				watch->callbacks.load(), watch->title_read.load(), watch->icon_read.load());
+		}
 		return;
 	}
 

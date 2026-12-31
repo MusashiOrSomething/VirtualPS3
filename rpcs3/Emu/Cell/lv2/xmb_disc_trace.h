@@ -3,6 +3,7 @@
 #include "util/types.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <optional>
 #include <string_view>
@@ -51,6 +52,102 @@ namespace xmb_bdvd
 	{
 		return requested_mode() != trace_mode::off;
 	}
+
+	// Only label guest paths. Never include the host mount or arbitrary
+	// filenames in the diagnostic. A non-disc path has no label.
+	constexpr std::string_view disc_label(std::string_view path)
+	{
+		const auto component = [&path]()
+		{
+			while (path.starts_with('/'))
+			{
+				path.remove_prefix(1);
+			}
+			const auto part = path.substr(0, path.find('/'));
+			path.remove_prefix(part.size());
+			return part;
+		};
+		if (!path.starts_with('/') || component() != "dev_bdvd")
+		{
+			return {};
+		}
+
+		const auto dir = component();
+		if (dir.empty())
+		{
+			return "disc root";
+		}
+		if (dir != "PS3_GAME")
+		{
+			return dir == "PS3_DISC.SFB" && path.empty() ? "PS3_DISC.SFB" : "other";
+		}
+		const auto file = component();
+		if (file.empty())
+		{
+			return "PS3_GAME";
+		}
+		if (file == "USRDIR" && component() == "EBOOT.BIN" && path.empty())
+		{
+			return "EBOOT.BIN";
+		}
+		if (path.empty() && (file == "PARAM.SFO" || file == "ICON0.PNG"))
+		{
+			return file;
+		}
+		return "other";
+	}
+
+	constexpr bool disc_worker(std::string_view name)
+	{
+		return name == "x3::_MediaDetect" || name == "x3::_EventHandlerService" ||
+			name == "x3::_EventHandler" || name == "x3::_xEventHandlerCallBack" ||
+			name == "x3::_PollingService" || name == "x3::_PollingServcieBDVD";
+	}
+
+	// Owned by the current storage manager. Never take its mutex from
+	// a filesystem or event syscall. Keep watching after MediaDetect exits
+	// because the menu may load metadata in a different worker.
+	struct disc_watch
+	{
+		std::atomic<bool> active{false};
+		std::atomic<u32> events{}, polls{}, callbacks{}, other_files{}, title_files{}, icon_files{};
+		std::atomic<bool> title_read{false}, icon_read{false};
+
+		void reset()
+		{
+			active = false;
+			events = polls = callbacks = other_files = title_files = icon_files = 0;
+			title_read = icon_read = false;
+		}
+
+		static bool take(std::atomic<u32>& count)
+		{
+			auto value = count.load(std::memory_order_relaxed);
+			while (value < 32)
+			{
+				if (count.compare_exchange_weak(value, value + 1, std::memory_order_relaxed))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		bool file(std::string_view label, bool read_data)
+		{
+			if (label == "PARAM.SFO")
+			{
+				return (read_data && !title_read.exchange(true)) || take(title_files);
+			}
+			if (label == "ICON0.PNG")
+			{
+				return (read_data && !icon_read.exchange(true)) || take(icon_files);
+			}
+			return !label.empty() && take(other_files);
+		}
+	};
+
+	disc_watch* active_watch();
 
 	struct trace_session
 	{
